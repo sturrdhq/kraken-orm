@@ -1,7 +1,20 @@
 import "std/encoding"
 import "std/json"
 
-/// Database-agnostic SQL parameter / cell value.
+/// Database-agnostic SQL parameter and result cell value.
+///
+/// Drivers convert between `SqlValue` and native database types when binding
+/// parameters or reading query rows.
+///
+/// ```kraken
+/// import "orm"
+///
+/// let id = orm.val(42)
+/// let name = orm.val("Ada")
+/// let empty = orm.null()
+/// let raw = orm.bytes(&[0xdeu8, 0xadu8])
+/// let payload = orm.json_val("{\"role\":\"admin\"}")
+/// ```
 pub enum SqlValue {
     Null
     Int(int)
@@ -11,6 +24,7 @@ pub enum SqlValue {
     Bytes([u8])
     Json(str)
 
+    /// Returns `true` when this value is `SqlValue.Null`.
     pub fn is_null(&self) -> bool {
         return when self {
             Null { true }
@@ -18,6 +32,8 @@ pub enum SqlValue {
         }
     }
 
+    /// Converts this value to `int`, coercing booleans (`1` or `0`) and numeric strings.
+    /// Returns `none` for null or non-integer values.
     pub fn as_int(&self) -> int? {
         return when self {
             Int(n) { n }
@@ -27,6 +43,8 @@ pub enum SqlValue {
         }
     }
 
+    /// Converts this value to `float`, widening integers and parsing numeric strings.
+    /// Returns `none` for null or non-numeric values.
     pub fn as_float(&self) -> float? {
         return when self {
             Float(f) { f }
@@ -36,6 +54,9 @@ pub enum SqlValue {
         }
     }
 
+    /// Converts this value to `bool`, accepting non-zero integers and common text forms
+    /// (`"t"`, `"true"`, `"TRUE"`, `"1"`, `"f"`, `"false"`, `"FALSE"`, `"0"`).
+    /// Returns `none` otherwise.
     pub fn as_bool(&self) -> bool? {
         return when self {
             Bool(b) { b }
@@ -51,6 +72,8 @@ pub enum SqlValue {
         }
     }
 
+    /// Converts this value to an owned `str`, formatting numbers and booleans as text.
+    /// Returns `none` for `Null` and `Bytes`.
     pub fn as_str(&self) -> str? {
         return when self {
             Text(s) { s.copy() }
@@ -62,6 +85,8 @@ pub enum SqlValue {
         }
     }
 
+    /// Returns a copy of the underlying bytes for `Bytes` and `Text` variants.
+    /// Returns `none` for other variants.
     pub fn as_bytes(&self) -> [u8]? {
         return when self {
             Bytes(b) { b.copy() }
@@ -74,6 +99,8 @@ pub enum SqlValue {
         }
     }
 
+    /// Converts this value into a `std/json` value.
+    /// Binary values are base64-encoded strings, and `Json` values are parsed when valid.
     pub fn to_json(&self) -> json.Json {
         return when self {
             Null { json.Json.Null }
@@ -89,16 +116,24 @@ pub enum SqlValue {
 
 /// Converts any plain Kraken value (`int`, `float`, `bool`, `&str`, `str`, `none`, list, or struct)
 /// into a typed `SqlValue`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// let params = [orm.val("Ada"), orm.val(36), orm.val(true)]
+/// ```
 pub fn val[V](v: V) -> SqlValue {
     let raw = json.stringify(&v)
     let parsed: json.Json = json.parse(&raw) else _ { return SqlValue.Text(raw) }
     return json_to_sql_value(&parsed)
 }
 
+/// Returns a SQL `NULL` value (`SqlValue.Null`).
 pub fn null() -> SqlValue {
     return SqlValue.Null
 }
 
+/// Copies a byte slice into a binary `SqlValue.Bytes` parameter.
 pub fn bytes(data: &[u8]) -> SqlValue {
     let mut out: [u8] = []
     out.reserve(data.len())
@@ -106,10 +141,13 @@ pub fn bytes(data: &[u8]) -> SqlValue {
     return SqlValue.Bytes(out)
 }
 
+/// Wraps a raw JSON text string as `SqlValue.Json`.
 pub fn json_val(raw: &str) -> SqlValue {
     return SqlValue.Json(raw.copy())
 }
 
+/// Converts a parsed `std/json` value into its corresponding `SqlValue` variant.
+/// Arrays and objects are serialized to `SqlValue.Json`.
 pub fn json_to_sql_value(j: &json.Json) -> SqlValue {
     return when j {
         Null { SqlValue.Null }
@@ -149,15 +187,34 @@ pub struct ColumnMeta {
     pub is_pk: bool
 }
 
-/// Database-agnostic result row with simple column getters and direct struct decoding (`decode[T]`).
+/// Database-agnostic result row with typed column getters and struct decoding via `decode[T]`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// struct User {
+///     id: int
+///     name: str
+/// }
+///
+/// fn inspect_row(row: &orm.SqlRow) fails str {
+///     let id = row.int("id") else 0
+///     let name = row.str("name") else str("")
+///     let user: User = try row.decode()
+///     print(id, name, user.name)
+/// }
+/// ```
 pub struct SqlRow {
     pub columns: [str]
     pub values: [SqlValue]
 
+    /// Returns the number of column values in this row.
     pub fn len(&self) -> usize { return self.values.len() }
 
+    /// Returns `true` when this row contains no column values.
     pub fn is_empty(&self) -> bool { return self.values.is_empty() }
 
+    /// Returns the 0-based index of the first column matching `name`, or `none` if absent.
     pub fn index_of(&self, name: &str) -> usize? {
         let mut i = 0usize
         while i < self.columns.len() {
@@ -169,46 +226,54 @@ pub struct SqlRow {
         return none
     }
 
+    /// Borrows the raw `SqlValue` at 0-based column index `idx`, or `none` if out of bounds.
     pub fn get(&self, idx: usize) -> &SqlValue? from self {
         return self.values.get(idx)
     }
 
+    /// Returns `true` if column `name` is missing or holds `SqlValue.Null`.
     pub fn is_null(&self, name: &str) -> bool {
         let idx = self.index_of(name) else { return true }
         let v = self.values.get(idx) else { return true }
         return v.is_null()
     }
 
+    /// Returns column `name` decoded as `int`, or `none` if missing, null, or not an integer.
     pub fn int(&self, name: &str) -> int? {
         let idx = self.index_of(name) else { return none }
         let v = self.values.get(idx) else { return none }
         return v.as_int()
     }
 
+    /// Returns column `name` decoded as `float`, or `none` if missing, null, or not numeric.
     pub fn float(&self, name: &str) -> float? {
         let idx = self.index_of(name) else { return none }
         let v = self.values.get(idx) else { return none }
         return v.as_float()
     }
 
+    /// Returns column `name` decoded as `bool`, or `none` if missing, null, or not boolean.
     pub fn bool(&self, name: &str) -> bool? {
         let idx = self.index_of(name) else { return none }
         let v = self.values.get(idx) else { return none }
         return v.as_bool()
     }
 
+    /// Returns column `name` decoded as an owned `str`, or `none` if missing, null, or binary.
     pub fn str(&self, name: &str) -> str? {
         let idx = self.index_of(name) else { return none }
         let v = self.values.get(idx) else { return none }
         return v.as_str()
     }
 
+    /// Returns column `name` decoded as bytes, or `none` if missing, null, or not binary/text.
     pub fn bytes(&self, name: &str) -> [u8]? {
         let idx = self.index_of(name) else { return none }
         let v = self.values.get(idx) else { return none }
         return v.as_bytes()
     }
 
+    /// Converts all columns and values in this row into a `std/json` object.
     pub fn to_json(&self) -> json.Json {
         let mut members: [json.Member] = []
         members.reserve(self.columns.len())
@@ -223,7 +288,7 @@ pub struct SqlRow {
         return json.Json.Object(members)
     }
 
-    /// Decodes this row directly into any plain Kraken struct `T`.
+    /// Decodes this row directly into any plain Kraken struct `T` whose field names match the columns.
     pub fn decode[T](&self) -> T fails str {
         let text = self.to_json().to_text()
         let out: T = json.parse(&text) else err {

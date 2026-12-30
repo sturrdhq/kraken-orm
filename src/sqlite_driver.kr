@@ -1,14 +1,29 @@
 import "std/sqlite" as sql3
 
-/// SQLite backend driver for `orm.Db` (backed by `std/sqlite`).
+/// SQLite backend driver for `orm.Db`, backed by `std/sqlite`.
+///
+/// Most callers open SQLite through `orm.sqlite` or `orm.memory`, or pass a
+/// `SqliteDriver` directly to `orm.open`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn open_local() fails str {
+///     let drv = try orm.SqliteDriver.open("app.db")
+///     let mut db = orm.open(drv)
+///     print(db.dialect())
+/// }
+/// ```
 pub struct SqliteDriver {
     db: sql3.Db
     schema_cache: [str: [ColumnMeta]]
 
+    /// Opens or creates a SQLite database file at `path`.
     pub fn open(path: &str) -> SqliteDriver fails str {
         return SqliteDriver(db: try sql3.Db.open(path), schema_cache: [:])
     }
 
+    /// Opens a fresh in-memory SQLite database (`:memory:`).
     pub fn memory() -> SqliteDriver fails str {
         return SqliteDriver(db: try sql3.Db.open(":memory:"), schema_cache: [:])
     }

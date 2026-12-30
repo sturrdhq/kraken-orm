@@ -1,20 +1,36 @@
 import "pg"
 
-/// PostgreSQL backend driver for `orm.Db` (backed by `kraken-pg`).
+/// PostgreSQL backend driver for `orm.Db`, backed by `kraken-pg`.
+///
+/// Most callers connect through `orm.postgres` or `orm.postgres_config`, or wrap
+/// an existing `pg.Client` with `PgDriver.from_client`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn connect_pg() fails str {
+///     let mut db = try orm.postgres("postgres://postgres:secret@127.0.0.1:5432/mydb")
+///     let pg_client = db.driver_mut().client_mut()
+///     pg_client.ping() else err { fail err.display() }
+/// }
+/// ```
 pub struct PgDriver {
     client: pg.Client
     schema_cache: [str: [ColumnMeta]]
 
+    /// Connects to PostgreSQL using a `postgres://` or `postgresql://` URL.
     pub fn connect(url: &str) -> PgDriver fails str {
         let client = pg.connect(url) else err { fail err.display() }
         return PgDriver(client: client, schema_cache: [:])
     }
 
+    /// Connects to PostgreSQL using an explicit `pg.Config`.
     pub fn connect_config(cfg: &pg.Config) -> PgDriver fails str {
         let client = pg.Client.connect(cfg) else err { fail err.display() }
         return PgDriver(client: client, schema_cache: [:])
     }
 
+    /// Wraps an already-connected `pg.Client` in a `PgDriver`.
     pub fn from_client(client: pg.Client) -> PgDriver {
         return PgDriver(client: client, schema_cache: [:])
     }

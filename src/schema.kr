@@ -26,16 +26,41 @@ pub struct IndexDef {
     pub unique: bool
 }
 
-/// Database-agnostic table schema builder (`orm.table("users")...`).
+/// Database-agnostic table schema builder created via `orm.table("users")`.
+///
+/// Column types and index DDL are translated for the active `Driver` when passed
+/// to `Db.create_table` or rendered with `TableSchema.to_sql`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn setup(db: &mut orm.Db[orm.SqliteDriver]) fails str {
+///     let users = orm.table("users")
+///         .id("id")
+///         .text("name")
+///         .unique_text("email")
+///         .bool("active")
+///         .index(&["active"])
+///     try db.create_table(&users)
+///
+///     let posts = orm.table("posts")
+///         .id("id")
+///         .references("user_id", "users", "id")
+///         .text("title")
+///     try db.create_table(&posts)
+/// }
+/// ```
 pub struct TableSchema {
     pub name: str
     pub columns: [ColumnDef]
     pub indexes: [IndexDef]
 
+    /// Creates an empty `TableSchema` for the table `name`.
     pub fn new(name: &str) -> TableSchema {
         return TableSchema(name: name.copy(), columns: [], indexes: [])
     }
 
+    /// Adds an auto-incrementing integer primary key column named `col`.
     pub fn id(self, col: &str) -> TableSchema {
         let mut next = self
         next.columns.push(ColumnDef(
@@ -50,6 +75,7 @@ pub struct TableSchema {
         return next
     }
 
+    /// Adds a non-auto-incrementing integer primary key column named `col`.
     pub fn int_pk(self, col: &str) -> TableSchema {
         let mut next = self
         next.columns.push(ColumnDef(
@@ -64,6 +90,7 @@ pub struct TableSchema {
         return next
     }
 
+    /// Adds a text primary key column named `col`.
     pub fn text_pk(self, col: &str) -> TableSchema {
         let mut next = self
         next.columns.push(ColumnDef(
@@ -78,58 +105,72 @@ pub struct TableSchema {
         return next
     }
 
+    /// Adds a non-null `TEXT` column named `col`.
     pub fn text(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Text, false, false)
     }
 
+    /// Adds a nullable `TEXT` column named `col`.
     pub fn nullable_text(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Text, true, false)
     }
 
+    /// Adds a non-null `UNIQUE TEXT` column named `col`.
     pub fn unique_text(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Text, false, true)
     }
 
+    /// Adds a non-null `INTEGER` column named `col`.
     pub fn int(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Int, false, false)
     }
 
+    /// Adds a nullable `INTEGER` column named `col`.
     pub fn nullable_int(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Int, true, false)
     }
 
+    /// Adds a non-null `UNIQUE INTEGER` column named `col`.
     pub fn unique_int(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Int, false, true)
     }
 
+    /// Adds a non-null floating-point (`DOUBLE PRECISION`) column named `col`.
     pub fn float(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Float, false, false)
     }
 
+    /// Adds a nullable floating-point (`DOUBLE PRECISION`) column named `col`.
     pub fn nullable_float(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Float, true, false)
     }
 
+    /// Adds a non-null boolean column named `col`.
     pub fn bool(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Bool, false, false)
     }
 
+    /// Adds a nullable boolean column named `col`.
     pub fn nullable_bool(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Bool, true, false)
     }
 
+    /// Adds a non-null binary column (`BLOB` in SQLite, `BYTEA` in PostgreSQL) named `col`.
     pub fn bytes(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Bytes, false, false)
     }
 
+    /// Adds a nullable binary column named `col`.
     pub fn nullable_bytes(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Bytes, true, false)
     }
 
+    /// Adds a non-null JSON column (`JSON` in SQLite, `JSONB` in PostgreSQL) named `col`.
     pub fn json(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Json, false, false)
     }
 
+    /// Adds a nullable JSON column named `col`.
     pub fn nullable_json(self, col: &str) -> TableSchema {
         return self.add_col(col, ColumnKind.Json, true, false)
     }
@@ -149,6 +190,7 @@ pub struct TableSchema {
         return next
     }
 
+    /// Adds a non-unique index covering the columns in `cols`.
     pub fn index(self, cols: &[&str]) -> TableSchema {
         let mut next = self
         let mut list: [str] = []
@@ -157,6 +199,7 @@ pub struct TableSchema {
         return next
     }
 
+    /// Adds a unique index covering the columns in `cols`.
     pub fn unique_index(self, cols: &[&str]) -> TableSchema {
         let mut next = self
         let mut list: [str] = []
@@ -268,6 +311,7 @@ pub struct Migration {
     pub up_sql: str
 }
 
+/// Constructs a `Migration` with a unique identifier `id` and SQL script `up_sql`.
 pub fn migration(id: &str, up_sql: &str) -> Migration {
     return Migration(id: id.copy(), up_sql: up_sql.copy())
 }

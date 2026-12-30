@@ -27,6 +27,29 @@ pub struct CompiledSql {
 }
 
 /// Reusable, dialect-agnostic SQL query builder created via `orm.from("table")`.
+///
+/// Supports `SELECT`, `COUNT`, `UPDATE`, and `DELETE` queries with parameterized
+/// predicates and automatic identifier validation.
+///
+/// ```kraken
+/// import "orm"
+///
+/// struct User {
+///     id: int
+///     name: str
+///     age: int
+///     active: bool
+/// }
+///
+/// fn active_adults(db: &mut orm.Db[orm.SqliteDriver]) -> [User] fails str {
+///     let q = orm.from("users")
+///         .where_eq("active", true)
+///         .where_gte("age", 18)
+///         .order_asc("name")
+///         .page(1, 20)
+///     return try db.get(&q)
+/// }
+/// ```
 pub struct Query {
     pub table: str
     pub select_cols: [str]
@@ -39,6 +62,7 @@ pub struct Query {
     pub offset_n: int?
     updates: [FieldPair]
 
+    /// Creates a new query targeting `table`.
     pub fn from(table: &str) -> Query {
         return Query(
             table: table.copy(),
@@ -54,6 +78,8 @@ pub struct Query {
         )
     }
 
+    /// Sets the `SELECT` projection list, replacing any previously chosen columns.
+    /// Accepts plain names (`"name"`), qualified names (`"users.name"`), `"*"`, and `"col AS alias"`.
     pub fn select(self, cols: &[&str]) -> Query {
         let mut next = self
         next.select_cols.clear()
@@ -61,52 +87,63 @@ pub struct Query {
         return next
     }
 
+    /// Enables `SELECT DISTINCT` on this query.
     pub fn distinct(self) -> Query {
         let mut next = self
         next.is_distinct = true
         return next
     }
 
+    /// Appends a `col = value` predicate to the `WHERE` clause.
     pub fn where_eq[V](self, col: &str, value: V) -> Query {
         return self.add_cmp(col, "=", val(value))
     }
 
+    /// Appends a `col != value` predicate to the `WHERE` clause.
     pub fn where_ne[V](self, col: &str, value: V) -> Query {
         return self.add_cmp(col, "!=", val(value))
     }
 
+    /// Appends a `col > value` predicate to the `WHERE` clause.
     pub fn where_gt[V](self, col: &str, value: V) -> Query {
         return self.add_cmp(col, ">", val(value))
     }
 
+    /// Appends a `col >= value` predicate to the `WHERE` clause.
     pub fn where_gte[V](self, col: &str, value: V) -> Query {
         return self.add_cmp(col, ">=", val(value))
     }
 
+    /// Appends a `col < value` predicate to the `WHERE` clause.
     pub fn where_lt[V](self, col: &str, value: V) -> Query {
         return self.add_cmp(col, "<", val(value))
     }
 
+    /// Appends a `col <= value` predicate to the `WHERE` clause.
     pub fn where_lte[V](self, col: &str, value: V) -> Query {
         return self.add_cmp(col, "<=", val(value))
     }
 
+    /// Appends a `col LIKE pattern` predicate to the `WHERE` clause.
     pub fn where_like(self, col: &str, pattern: &str) -> Query {
         return self.add_cmp(col, "LIKE", SqlValue.Text(pattern.copy()))
     }
 
+    /// Appends a `col IN (...)` predicate. An empty `values` slice compiles to `1 = 0`.
     pub fn where_in(self, col: &str, values: &[SqlValue]) -> Query {
         let mut next = self
         next.filters.push(Filter.InList(col: col.copy(), values: values.copy()))
         return next
     }
 
+    /// Appends a `col IS NULL` predicate to the `WHERE` clause.
     pub fn where_null(self, col: &str) -> Query {
         let mut next = self
         next.filters.push(Filter.IsNull(col: col.copy(), negated: false))
         return next
     }
 
+    /// Appends a `col IS NOT NULL` predicate to the `WHERE` clause.
     pub fn where_not_null(self, col: &str) -> Query {
         let mut next = self
         next.filters.push(Filter.IsNull(col: col.copy(), negated: true))
@@ -120,6 +157,7 @@ pub struct Query {
         return next
     }
 
+    /// Appends an `INNER JOIN other_table ON left_col = right_col` clause.
     pub fn join(self, other_table: &str, left_col: &str, right_col: &str) -> Query {
         let mut next = self
         next.joins.push(JoinClause(
@@ -131,6 +169,7 @@ pub struct Query {
         return next
     }
 
+    /// Appends a `LEFT JOIN other_table ON left_col = right_col` clause.
     pub fn left_join(self, other_table: &str, left_col: &str, right_col: &str) -> Query {
         let mut next = self
         next.joins.push(JoinClause(
@@ -142,12 +181,14 @@ pub struct Query {
         return next
     }
 
+    /// Appends `col` to the `GROUP BY` clause.
     pub fn group_by(self, col: &str) -> Query {
         let mut next = self
         next.groups.push(col.copy())
         return next
     }
 
+    /// Appends an `ORDER BY` clause for `col` with direction `"asc"` or `"desc"` (case-insensitive).
     pub fn order_by(self, col: &str, dir: &str) -> Query {
         let is_desc = dir.trim().to_lower() == "desc"
         let mut next = self
@@ -155,20 +196,24 @@ pub struct Query {
         return next
     }
 
+    /// Appends an `ORDER BY col ASC` clause.
     pub fn order_asc(self, col: &str) -> Query {
         return self.order_by(col, "asc")
     }
 
+    /// Appends an `ORDER BY col DESC` clause.
     pub fn order_desc(self, col: &str) -> Query {
         return self.order_by(col, "desc")
     }
 
+    /// Sets the `LIMIT` clause (negative values are clamped to `0`).
     pub fn limit(self, n: int) -> Query {
         let mut next = self
         next.limit_n = n.max(0)
         return next
     }
 
+    /// Sets the `OFFSET` clause (negative values are clamped to `0`).
     pub fn offset(self, n: int) -> Query {
         let mut next = self
         next.offset_n = n.max(0)
@@ -361,7 +406,16 @@ pub struct Query {
     }
 }
 
-/// Top-level helper to start a portable query against `table`.
+/// Top-level helper to start a portable `Query` against `table`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn deactivate_user(db: &mut orm.Db[orm.SqliteDriver], user_id: int) -> int fails str {
+///     let q = orm.from("users").where_eq("id", user_id).set("active", false)
+///     return try db.update(&q)
+/// }
+/// ```
 pub fn from(table: &str) -> Query {
     return Query.from(table)
 }

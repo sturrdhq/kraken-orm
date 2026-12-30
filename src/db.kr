@@ -2,9 +2,33 @@ import "pg"
 import "std/clock"
 
 /// Database-agnostic ORM handle generic over any `Driver` (SQLite, PostgreSQL, or a custom driver).
+///
+/// Provides struct CRUD, portable schema creation and migrations, query execution,
+/// callback transactions, and parameterized raw SQL helpers.
+///
+/// ```kraken
+/// import "orm"
+///
+/// struct User {
+///     id: int
+///     name: str
+///     active: bool
+/// }
+///
+/// fn example() fails str {
+///     let mut db = try orm.memory()
+///     let schema = orm.table("users").id("id").text("name").bool("active")
+///     try db.create_table(&schema)
+///
+///     let id = try db.create("users", &User(id: 0, name: str("Ada"), active: true))
+///     let user: User? = try db.find("users", id)
+///     print(user.is_some())
+/// }
+/// ```
 pub struct Db[D: Driver] {
     drv: D
 
+    /// Wraps a `Driver` instance in a `Db` handle.
     pub fn new(driver: D) -> Db[D] {
         return Db(drv: driver)
     }
@@ -14,11 +38,12 @@ pub struct Db[D: Driver] {
         return self.drv.dialect()
     }
 
-    /// Exposes the underlying driver for dialect-specific operations.
+    /// Exposes a shared reference to the underlying driver for dialect-specific inspection.
     pub fn driver(&self) -> &D from self {
         return &self.drv
     }
 
+    /// Exposes a mutable reference to the underlying driver for dialect-specific operations.
     pub fn driver_mut(&mut self) -> &mut D from self {
         return &mut self.drv
     }
@@ -40,7 +65,20 @@ pub struct Db[D: Driver] {
     }
 
     /// Runs ordered migrations idempotently, recording applied IDs in `_orm_migrations`.
+    /// Each pending migration runs inside its own transaction and rolls back on failure.
     /// Returns the list of newly applied migration IDs.
+    ///
+    /// ```kraken
+    /// import "orm"
+    ///
+    /// fn run_migrations(db: &mut orm.Db[orm.SqliteDriver]) -> [str] fails str {
+    ///     let list = [
+    ///         orm.migration("001_init", "CREATE TABLE items (id INTEGER PRIMARY KEY, title TEXT NOT NULL)"),
+    ///         orm.migration("002_idx", "CREATE INDEX idx_items_title ON items (title)"),
+    ///     ]
+    ///     return try db.migrate(&list)
+    /// }
+    /// ```
     pub fn migrate(&mut self, migrations: &[Migration]) -> [str] fails str {
         let mig_table = TableSchema.new("_orm_migrations").text_pk("id").int("applied_at")
         try self.create_table(&mig_table)
@@ -87,8 +125,21 @@ pub struct Db[D: Driver] {
         return try self.drv.execute(&compiled.sql, &compiled.params)
     }
 
-    /// Inserts struct `record` into `table`, skipping `"id"` when `id == 0` so auto-increment assigns it,
+    /// Inserts struct `record` into `table_name`, skipping `"id"` when `id == 0` so auto-increment assigns it,
     /// and returns the generated integer ID.
+    ///
+    /// ```kraken
+    /// import "orm"
+    ///
+    /// struct Item {
+    ///     id: int
+    ///     title: str
+    /// }
+    ///
+    /// fn add_item(db: &mut orm.Db[orm.SqliteDriver]) -> int fails str {
+    ///     return try db.create("items", &Item(id: 0, title: str("Notebook")))
+    /// }
+    /// ```
     pub fn create[T](&mut self, table_name: &str, record: &T) -> int fails str {
         let tbl = try validate_ident(table_name)
         let fields = try struct_to_fields(record)
@@ -205,6 +256,21 @@ pub struct Db[D: Driver] {
     }
 
     /// Executes `q` and decodes every matching row directly into `[T]`.
+    ///
+    /// ```kraken
+    /// import "orm"
+    ///
+    /// struct User {
+    ///     id: int
+    ///     name: str
+    ///     active: bool
+    /// }
+    ///
+    /// fn list_active(db: &mut orm.Db[orm.SqliteDriver]) -> [User] fails str {
+    ///     let q = orm.from("users").where_eq("active", true).order_asc("name")
+    ///     return try db.get(&q)
+    /// }
+    /// ```
     pub fn get[T](&mut self, q: &Query) -> [T] fails str {
         let rows = try self.rows(q)
         let mut out: [T] = []
@@ -261,6 +327,17 @@ pub struct Db[D: Driver] {
     // --- Transactions & Raw SQL Escape Hatch ---
 
     /// Runs `body` inside a transaction, committing on success or rolling back automatically on error.
+    ///
+    /// ```kraken
+    /// import "orm"
+    ///
+    /// fn archive_inactive(db: &mut orm.Db[orm.SqliteDriver]) -> int fails str {
+    ///     return try db.tx(|tx| {
+    ///         let deleted = try tx.delete(&orm.from("users").where_eq("active", false))
+    ///         return deleted
+    ///     })
+    /// }
+    /// ```
     pub fn tx[T](
         &mut self,
         body: &mut fn(&mut Db[D]) -> T fails str,
@@ -291,7 +368,20 @@ pub struct Db[D: Driver] {
         return try self.drv.query(&rewritten, params, &[])
     }
 
-    /// Executes a raw parameterized SQL query and decodes every row into `[T]`.
+    /// Executes a raw parameterized SQL query (using `?` placeholders rewritten for the active dialect)
+    /// and decodes every row into `[T]`.
+    ///
+    /// ```kraken
+    /// import "orm"
+    ///
+    /// struct NameRow {
+    ///     name: str
+    /// }
+    ///
+    /// fn older_than(db: &mut orm.Db[orm.SqliteDriver], min_age: int) -> [NameRow] fails str {
+    ///     return try db.raw_as("SELECT name FROM users WHERE age >= ?", &[orm.val(min_age)])
+    /// }
+    /// ```
     pub fn raw_as[T](&mut self, sql: &str, params: &[SqlValue]) -> [T] fails str {
         let rows = try self.raw_query(sql, params)
         let mut out: [T] = []
@@ -306,6 +396,15 @@ pub struct Db[D: Driver] {
 // --- Top-Level Constructors ---
 
 /// Opens a SQLite database file (creating it if needed) wrapped in `orm.Db`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn open_file() fails str {
+///     let mut db = try orm.sqlite("app.db")
+///     let _ = try db.count("users")
+/// }
+/// ```
 pub fn sqlite(path: &str) -> Db[SqliteDriver] fails str {
     return Db.new(try SqliteDriver.open(path))
 }
@@ -316,6 +415,15 @@ pub fn memory() -> Db[SqliteDriver] fails str {
 }
 
 /// Connects to PostgreSQL via a `postgres://` or `postgresql://` URL wrapped in `orm.Db`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn connect_db() fails str {
+///     let mut db = try orm.postgres("postgres://postgres:secret@127.0.0.1:5432/mydb")
+///     print(db.dialect())
+/// }
+/// ```
 pub fn postgres(url: &str) -> Db[PgDriver] fails str {
     return Db.new(try PgDriver.connect(url))
 }

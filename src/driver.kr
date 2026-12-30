@@ -1,5 +1,15 @@
 /// Pluggable relational database backend interface.
-/// Implement this trait to connect any SQL database (PostgreSQL, SQLite, MySQL, DuckDB, etc.) to `orm.Db`.
+///
+/// Implement this trait to connect any SQL database (PostgreSQL, SQLite, MySQL,
+/// DuckDB, or a test double) to `orm.Db` via `orm.open`.
+///
+/// ```kraken
+/// import "orm"
+///
+/// fn count_users[D: orm.Driver](db: &mut orm.Db[D]) -> int fails str {
+///     return try db.count("users")
+/// }
+/// ```
 pub trait Driver {
     /// Short dialect name such as `"sqlite"`, `"postgres"`, or `"mysql"`.
     fn dialect(&self) -> &str
@@ -53,10 +63,13 @@ pub trait Driver {
     /// Executes an `INSERT` statement and returns the generated integer primary key (`id_col`).
     fn insert_returning_id(&mut self, sql: &str, params: &[SqlValue], id_col: &str) -> int fails str
 
+    /// Starts a database transaction.
     fn begin(&mut self) fails str
 
+    /// Commits the current database transaction.
     fn commit(&mut self) fails str
 
+    /// Rolls back the current database transaction.
     fn rollback(&mut self) fails str
 }
 
