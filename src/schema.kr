@@ -1,0 +1,273 @@
+/// Portable column type translated per database driver on `create_table`.
+pub enum ColumnKind {
+    AutoId
+    Int
+    Float
+    Bool
+    Text
+    Bytes
+    Json
+}
+
+/// Column definition inside a `TableSchema`.
+pub struct ColumnDef {
+    pub name: str
+    pub kind: ColumnKind
+    pub nullable: bool
+    pub primary_key: bool
+    pub unique: bool
+    pub ref_table: str?
+    pub ref_col: str?
+}
+
+/// Index definition inside a `TableSchema`.
+pub struct IndexDef {
+    pub cols: [str]
+    pub unique: bool
+}
+
+/// Database-agnostic table schema builder (`orm.table("users")...`).
+pub struct TableSchema {
+    pub name: str
+    pub columns: [ColumnDef]
+    pub indexes: [IndexDef]
+
+    pub fn new(name: &str) -> TableSchema {
+        return TableSchema(name: name.copy(), columns: [], indexes: [])
+    }
+
+    pub fn id(self, col: &str) -> TableSchema {
+        let mut next = self
+        next.columns.push(ColumnDef(
+            name: col.copy(),
+            kind: ColumnKind.AutoId,
+            nullable: false,
+            primary_key: true,
+            unique: false,
+            ref_table: none,
+            ref_col: none,
+        ))
+        return next
+    }
+
+    pub fn int_pk(self, col: &str) -> TableSchema {
+        let mut next = self
+        next.columns.push(ColumnDef(
+            name: col.copy(),
+            kind: ColumnKind.Int,
+            nullable: false,
+            primary_key: true,
+            unique: false,
+            ref_table: none,
+            ref_col: none,
+        ))
+        return next
+    }
+
+    pub fn text_pk(self, col: &str) -> TableSchema {
+        let mut next = self
+        next.columns.push(ColumnDef(
+            name: col.copy(),
+            kind: ColumnKind.Text,
+            nullable: false,
+            primary_key: true,
+            unique: false,
+            ref_table: none,
+            ref_col: none,
+        ))
+        return next
+    }
+
+    pub fn text(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Text, false, false)
+    }
+
+    pub fn nullable_text(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Text, true, false)
+    }
+
+    pub fn unique_text(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Text, false, true)
+    }
+
+    pub fn int(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Int, false, false)
+    }
+
+    pub fn nullable_int(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Int, true, false)
+    }
+
+    pub fn unique_int(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Int, false, true)
+    }
+
+    pub fn float(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Float, false, false)
+    }
+
+    pub fn nullable_float(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Float, true, false)
+    }
+
+    pub fn bool(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Bool, false, false)
+    }
+
+    pub fn nullable_bool(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Bool, true, false)
+    }
+
+    pub fn bytes(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Bytes, false, false)
+    }
+
+    pub fn nullable_bytes(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Bytes, true, false)
+    }
+
+    pub fn json(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Json, false, false)
+    }
+
+    pub fn nullable_json(self, col: &str) -> TableSchema {
+        return self.add_col(col, ColumnKind.Json, true, false)
+    }
+
+    /// Adds a non-null integer foreign key column referencing `ref_table(ref_col)`.
+    pub fn references(self, col: &str, ref_table: &str, ref_col: &str) -> TableSchema {
+        let mut next = self
+        next.columns.push(ColumnDef(
+            name: col.copy(),
+            kind: ColumnKind.Int,
+            nullable: false,
+            primary_key: false,
+            unique: false,
+            ref_table: ref_table.copy(),
+            ref_col: ref_col.copy(),
+        ))
+        return next
+    }
+
+    pub fn index(self, cols: &[&str]) -> TableSchema {
+        let mut next = self
+        let mut list: [str] = []
+        for c in cols { list.push(c.copy()) }
+        next.indexes.push(IndexDef(cols: list, unique: false))
+        return next
+    }
+
+    pub fn unique_index(self, cols: &[&str]) -> TableSchema {
+        let mut next = self
+        let mut list: [str] = []
+        for c in cols { list.push(c.copy()) }
+        next.indexes.push(IndexDef(cols: list, unique: true))
+        return next
+    }
+
+    fn add_col(self, col: &str, kind: ColumnKind, nullable: bool, unique: bool) -> TableSchema {
+        let mut next = self
+        next.columns.push(ColumnDef(
+            name: col.copy(),
+            kind: kind,
+            nullable: nullable,
+            primary_key: false,
+            unique: unique,
+            ref_table: none,
+            ref_col: none,
+        ))
+        return next
+    }
+
+    /// Renders `CREATE TABLE IF NOT EXISTS ...` and index DDL tailored to `drv`.
+    pub fn to_sql[D: Driver](&self, drv: &D) -> [str] fails str {
+        let tbl = try validate_ident(&self.name)
+        if self.columns.is_empty() {
+            fail f"table '{tbl}' must have at least one column"
+        }
+
+        let mut ddl = f"CREATE TABLE IF NOT EXISTS {drv.quote_ident(&tbl)} ("
+        let mut i = 0usize
+        while i < self.columns.len() {
+            if i > 0 { ddl.push_str(", ") }
+            let col = &self.columns[i]
+            let cname = try validate_ident(&col.name)
+            let qcol = drv.quote_ident(&cname)
+
+            when &col.kind {
+                AutoId {
+                    ddl.push_str(&f"{qcol} {drv.auto_id_sql()}")
+                }
+                _ {
+                    let sql_type = when &col.kind {
+                        Int { "INTEGER" }
+                        Float { "DOUBLE PRECISION" }
+                        Bool { drv.bool_sql() }
+                        Text { "TEXT" }
+                        Bytes { drv.bytes_sql() }
+                        Json { drv.json_sql() }
+                        AutoId { drv.auto_id_sql() }
+                    }
+                    ddl.push_str(&f"{qcol} {sql_type}")
+                    if col.primary_key {
+                        ddl.push_str(" PRIMARY KEY")
+                    } else if !col.nullable {
+                        ddl.push_str(" NOT NULL")
+                    }
+                    if col.unique {
+                        ddl.push_str(" UNIQUE")
+                    }
+                    if let rt = &col.ref_table {
+                        let rc = &col.ref_col else "id"
+                        let vt = try validate_ident(rt)
+                        let vc = try validate_ident(rc)
+                        ddl.push_str(&f" REFERENCES {drv.quote_ident(&vt)}({drv.quote_ident(&vc)})")
+                    }
+                }
+            }
+            i += 1
+        }
+        ddl.push(')')
+
+        let mut stmts: [str] = [ddl]
+        let mut idx_n = 0usize
+        while idx_n < self.indexes.len() {
+            let idx = &self.indexes[idx_n]
+            if !idx.cols.is_empty() {
+                let mut col_sql = str("")
+                let mut name_parts = f"idx_{tbl}"
+                let mut k = 0usize
+                while k < idx.cols.len() {
+                    if k > 0 { col_sql.push_str(", ") }
+                    let vc = try validate_ident(&idx.cols[k])
+                    col_sql.push_str(&drv.quote_ident(&vc))
+                    name_parts.push_str(&f"_{vc}")
+                    k += 1
+                }
+                let kw = idx.unique ?
+                    "CREATE UNIQUE INDEX IF NOT EXISTS" :
+                    "CREATE INDEX IF NOT EXISTS"
+                stmts.push(
+                    f"{kw} {drv.quote_ident(&name_parts)} ON {drv.quote_ident(&tbl)} ({col_sql})",
+                )
+            }
+            idx_n += 1
+        }
+        return stmts
+    }
+}
+
+/// Top-level helper to start defining a portable table schema.
+pub fn table(name: &str) -> TableSchema {
+    return TableSchema.new(name)
+}
+
+/// Named schema migration executed idempotently by `Db.migrate`.
+pub struct Migration {
+    pub id: str
+    pub up_sql: str
+}
+
+pub fn migration(id: &str, up_sql: &str) -> Migration {
+    return Migration(id: id.copy(), up_sql: up_sql.copy())
+}

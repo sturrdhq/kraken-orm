@@ -1,0 +1,396 @@
+import "pg"
+import "std/clock"
+
+/// Database-agnostic ORM handle generic over any `Driver` (SQLite, PostgreSQL, or a custom driver).
+pub struct Db[D: Driver] {
+    drv: D
+
+    pub fn new(driver: D) -> Db[D] {
+        return Db(drv: driver)
+    }
+
+    /// Returns the active dialect name (`"sqlite"`, `"postgres"`, etc.).
+    pub fn dialect(&self) -> &str {
+        return self.drv.dialect()
+    }
+
+    /// Exposes the underlying driver for dialect-specific operations.
+    pub fn driver(&self) -> &D from self {
+        return &self.drv
+    }
+
+    pub fn driver_mut(&mut self) -> &mut D from self {
+        return &mut self.drv
+    }
+
+    // --- Schema & Migrations ---
+
+    /// Creates a table and its indexes from a portable `TableSchema`.
+    pub fn create_table(&mut self, schema: &TableSchema) fails str {
+        let stmts = try schema.to_sql(&self.drv)
+        for s in &stmts {
+            try self.drv.exec_raw(s)
+        }
+    }
+
+    /// Drops `table` if it exists.
+    pub fn drop_table(&mut self, table_name: &str) fails str {
+        let valid = try validate_ident(table_name)
+        try self.drv.exec_raw(&f"DROP TABLE IF EXISTS {self.drv.quote_ident(&valid)}")
+    }
+
+    /// Runs ordered migrations idempotently, recording applied IDs in `_orm_migrations`.
+    /// Returns the list of newly applied migration IDs.
+    pub fn migrate(&mut self, migrations: &[Migration]) -> [str] fails str {
+        let mig_table = TableSchema.new("_orm_migrations").text_pk("id").int("applied_at")
+        try self.create_table(&mig_table)
+
+        let existing = try self.rows(&Query.from("_orm_migrations").select(&["id"]))
+        let mut applied_ids: [str] = []
+        for r in &existing {
+            if let id = r.str("id") { applied_ids.push(id) }
+        }
+
+        let mut ran: [str] = []
+        for m in migrations {
+            if applied_ids.contains(&m.id) {
+                continue
+            }
+            try self.drv.begin()
+            self.drv.exec_raw(&m.up_sql) else err {
+                self.drv.rollback() else _ {}
+                fail f"migration '{m.id}' failed: {err}"
+            }
+            let now_secs = clock.now_ms() / 1000
+            let ins_sql = f"INSERT INTO {self.drv.quote_ident("_orm_migrations")} ({self.drv.quote_ident("id")}, {self.drv.quote_ident("applied_at")}) VALUES ({self.drv.placeholder(1)}, {self.drv.placeholder(2)})"
+            let _ = self.drv.execute(
+                &ins_sql,
+                &[SqlValue.Text(m.id.copy()), SqlValue.Int(now_secs)],
+            ) else err {
+                self.drv.rollback() else _ {}
+                fail f"failed to record migration '{m.id}': {err}"
+            }
+            try self.drv.commit()
+            applied_ids.push(m.id.copy())
+            ran.push(m.id.copy())
+        }
+        return ran
+    }
+
+    // --- Everyday Struct CRUD ---
+
+    /// Inserts all fields of struct `record` into `table` and returns rows affected.
+    pub fn insert[T](&mut self, table_name: &str, record: &T) -> int fails str {
+        let tbl = try validate_ident(table_name)
+        let fields = try struct_to_fields(record)
+        let compiled = try build_insert_sql(&self.drv, &tbl, &fields, false)
+        return try self.drv.execute(&compiled.sql, &compiled.params)
+    }
+
+    /// Inserts struct `record` into `table`, skipping `"id"` when `id == 0` so auto-increment assigns it,
+    /// and returns the generated integer ID.
+    pub fn create[T](&mut self, table_name: &str, record: &T) -> int fails str {
+        let tbl = try validate_ident(table_name)
+        let fields = try struct_to_fields(record)
+        let compiled = try build_insert_sql(&self.drv, &tbl, &fields, true)
+        return try self.drv.insert_returning_id(&compiled.sql, &compiled.params, "id")
+    }
+
+    /// Inserts a slice of structs inside a single transaction and returns total rows inserted.
+    pub fn insert_many[T](&mut self, table_name: &str, records: &[T]) -> int fails str {
+        if records.is_empty() { return 0 }
+        let tbl = try validate_ident(table_name)
+        try self.drv.begin()
+        let mut total = 0
+        for rec in records {
+            let fields = struct_to_fields(rec) else err {
+                self.drv.rollback() else _ {}
+                fail err
+            }
+            let compiled = build_insert_sql(&self.drv, &tbl, &fields, false) else err {
+                self.drv.rollback() else _ {}
+                fail err
+            }
+            let n = self.drv.execute(&compiled.sql, &compiled.params) else err {
+                self.drv.rollback() else _ {}
+                fail err
+            }
+            total += n
+        }
+        try self.drv.commit()
+        return total
+    }
+
+    /// Upserts struct `record` by its `"id"` field: updates the row if `id` exists, otherwise inserts it.
+    pub fn save[T](&mut self, table_name: &str, record: &T) fails str {
+        let tbl = try validate_ident(table_name)
+        let fields = try struct_to_fields(record)
+        let mut id_val: SqlValue? = none
+        for f in &fields {
+            if f.name == "id" {
+                id_val = f.value.copy()
+                break
+            }
+        }
+        let id = id_val else {
+            let _ = try self.insert(table_name, record)
+            return
+        }
+        let mut exists_q = Query.from(&tbl)
+        exists_q = exists_q.where_eq("id", id.to_json())
+        // Check by matching id directly
+        let check_sql = f"SELECT COUNT(*) AS count FROM {self.drv.quote_ident(&tbl)} WHERE {self.drv.quote_ident("id")} = {self.drv.placeholder(1)}"
+        let rows = try self.drv.query(
+            &check_sql,
+            &[id.copy()],
+            &[ColumnMeta(name: str("count"), sql_type: str("INTEGER"), is_pk: false)],
+        )
+        let exists = !rows.is_empty() && (rows[0].int("count") else 0) > 0
+        if !exists {
+            let compiled = try build_insert_sql(&self.drv, &tbl, &fields, false)
+            let _ = try self.drv.execute(&compiled.sql, &compiled.params)
+            return
+        }
+
+        let mut sql = f"UPDATE {self.drv.quote_ident(&tbl)} SET "
+        let mut params: [SqlValue] = []
+        let mut added = 0
+        for f in &fields {
+            if f.name == "id" { continue }
+            if added > 0 { sql.push_str(", ") }
+            let vc = try validate_ident(&f.name)
+            params.push(f.value.copy())
+            sql.push_str(&f"{self.drv.quote_ident(&vc)} = {self.drv.placeholder(params.len())}")
+            added += 1
+        }
+        if added == 0 { return }
+        params.push(id)
+        sql.push_str(&f" WHERE {self.drv.quote_ident("id")} = {self.drv.placeholder(params.len())}")
+        let _ = try self.drv.execute(&sql, &params)
+    }
+
+    /// Finds a single record by integer `id` column and decodes it into `T?`.
+    pub fn find[T](&mut self, table_name: &str, id: int) -> T? fails str {
+        return try self.first(&Query.from(table_name).where_eq("id", id))
+    }
+
+    /// Finds the first record where `col = value` and decodes it into `T?`.
+    pub fn find_by[T, V](&mut self, table_name: &str, col: &str, value: V) -> T? fails str {
+        return try self.first(&Query.from(table_name).where_eq(col, value))
+    }
+
+    /// Returns every row in `table_name` decoded into `[T]`.
+    pub fn all[T](&mut self, table_name: &str) -> [T] fails str {
+        return try self.get(&Query.from(table_name))
+    }
+
+    /// Returns total row count of `table_name`.
+    pub fn count(&mut self, table_name: &str) -> int fails str {
+        return try self.count_of(&Query.from(table_name))
+    }
+
+    /// Deletes a single row by integer `id` and returns rows deleted (`0` or `1`).
+    pub fn delete_id(&mut self, table_name: &str, id: int) -> int fails str {
+        return try self.delete(&Query.from(table_name).where_eq("id", id))
+    }
+
+    // --- Executing Query Builders ---
+
+    /// Executes `q` and returns raw database-agnostic `SqlRow`s (useful for JOINs and aggregates).
+    pub fn rows(&mut self, q: &Query) -> [SqlRow] fails str {
+        let table_cols = try self.drv.table_columns(&q.table)
+        let compiled = try q.build_select(&self.drv, &table_cols)
+        let hints = build_select_hints(q, &table_cols)
+        return try self.drv.query(&compiled.sql, &compiled.params, &hints)
+    }
+
+    /// Executes `q` and decodes every matching row directly into `[T]`.
+    pub fn get[T](&mut self, q: &Query) -> [T] fails str {
+        let rows = try self.rows(q)
+        let mut out: [T] = []
+        out.reserve(rows.len())
+        for r in &rows {
+            out.push(try r.decode())
+        }
+        return out
+    }
+
+    /// Executes `q` with `LIMIT 1` and decodes the first row into `T?`.
+    pub fn first[T](&mut self, q: &Query) -> T? fails str {
+        let limited = q.copy().limit(1)
+        let rows = try self.rows(&limited)
+        if rows.is_empty() {
+            return none
+        }
+        return try rows[0].decode()
+    }
+
+    /// Executes `q` with `LIMIT 1` and decodes the row into `T`, failing if no row matches.
+    pub fn one[T](&mut self, q: &Query) -> T fails str {
+        let item: T? = try self.first(q)
+        let found = item else { fail f"no matching row found in '{q.table}'" }
+        return found
+    }
+
+    /// Counts rows matching `q`.
+    pub fn count_of(&mut self, q: &Query) -> int fails str {
+        let compiled = try q.build_count(&self.drv)
+        let hints = [ColumnMeta(name: str("count"), sql_type: str("INTEGER"), is_pk: false)]
+        let rows = try self.drv.query(&compiled.sql, &compiled.params, &hints)
+        if rows.is_empty() { return 0 }
+        return rows[0].int("count") else 0
+    }
+
+    /// Returns `true` if at least one row matches `q`.
+    pub fn exists(&mut self, q: &Query) -> bool fails str {
+        return (try self.count_of(q)) > 0
+    }
+
+    /// Executes an `UPDATE` built from `q`'s `.set(...)` and `.where_*(...)` clauses.
+    pub fn update(&mut self, q: &Query) -> int fails str {
+        let compiled = try q.build_update(&self.drv)
+        return try self.drv.execute(&compiled.sql, &compiled.params)
+    }
+
+    /// Executes a `DELETE` built from `q`'s `.where_*(...)` clauses.
+    pub fn delete(&mut self, q: &Query) -> int fails str {
+        let compiled = try q.build_delete(&self.drv)
+        return try self.drv.execute(&compiled.sql, &compiled.params)
+    }
+
+    // --- Transactions & Raw SQL Escape Hatch ---
+
+    /// Runs `body` inside a transaction, committing on success or rolling back automatically on error.
+    pub fn tx[T](
+        &mut self,
+        body: &mut fn(&mut Db[D]) -> T fails str,
+    ) -> T from body, self fails str {
+        try self.drv.begin()
+        let out = body(self) else err {
+            self.drv.rollback() else _ {}
+            fail err
+        }
+        try self.drv.commit()
+        return out
+    }
+
+    /// Executes a raw SQL script / DDL statement directly.
+    pub fn exec(&mut self, sql: &str) fails str {
+        try self.drv.exec_raw(sql)
+    }
+
+    /// Executes a raw parameterized SQL write statement (using `?` placeholders rewritten for the active dialect).
+    pub fn raw_exec(&mut self, sql: &str, params: &[SqlValue]) -> int fails str {
+        let rewritten = rewrite_qmarks(&self.drv, sql, 0, params.len())
+        return try self.drv.execute(&rewritten, params)
+    }
+
+    /// Executes a raw parameterized SQL query (using `?` placeholders rewritten for the active dialect).
+    pub fn raw_query(&mut self, sql: &str, params: &[SqlValue]) -> [SqlRow] fails str {
+        let rewritten = rewrite_qmarks(&self.drv, sql, 0, params.len())
+        return try self.drv.query(&rewritten, params, &[])
+    }
+
+    /// Executes a raw parameterized SQL query and decodes every row into `[T]`.
+    pub fn raw_as[T](&mut self, sql: &str, params: &[SqlValue]) -> [T] fails str {
+        let rows = try self.raw_query(sql, params)
+        let mut out: [T] = []
+        out.reserve(rows.len())
+        for r in &rows {
+            out.push(try r.decode())
+        }
+        return out
+    }
+}
+
+// --- Top-Level Constructors ---
+
+/// Opens a SQLite database file (creating it if needed) wrapped in `orm.Db`.
+pub fn sqlite(path: &str) -> Db[SqliteDriver] fails str {
+    return Db.new(try SqliteDriver.open(path))
+}
+
+/// Opens a fresh in-memory SQLite database wrapped in `orm.Db`.
+pub fn memory() -> Db[SqliteDriver] fails str {
+    return Db.new(try SqliteDriver.memory())
+}
+
+/// Connects to PostgreSQL via a `postgres://` or `postgresql://` URL wrapped in `orm.Db`.
+pub fn postgres(url: &str) -> Db[PgDriver] fails str {
+    return Db.new(try PgDriver.connect(url))
+}
+
+/// Connects to PostgreSQL using an explicit `pg.Config` (e.g. custom TLS CA PEM) wrapped in `orm.Db`.
+pub fn postgres_config(cfg: &pg.Config) -> Db[PgDriver] fails str {
+    return Db.new(try PgDriver.connect_config(cfg))
+}
+
+/// Wraps any custom relational database `Driver` in `orm.Db`.
+pub fn open[D: Driver](driver: D) -> Db[D] {
+    return Db.new(driver)
+}
+
+fn build_insert_sql[D: Driver](
+    drv: &D,
+    tbl: &str,
+    fields: &[FieldPair],
+    skip_zero_id: bool,
+) -> CompiledSql fails str {
+    let mut cols_sql = str("")
+    let mut vals_sql = str("")
+    let mut params: [SqlValue] = []
+
+    for f in fields {
+        if skip_zero_id && f.name == "id" {
+            if let n = f.value.as_int() {
+                if n == 0 { continue }
+            }
+            if f.value.is_null() { continue }
+        }
+        if !params.is_empty() {
+            cols_sql.push_str(", ")
+            vals_sql.push_str(", ")
+        }
+        let vc = try validate_ident(&f.name)
+        cols_sql.push_str(&drv.quote_ident(&vc))
+        params.push(f.value.copy())
+        vals_sql.push_str(&drv.placeholder(params.len()))
+    }
+    if params.is_empty() {
+        fail f"no fields to insert into '{tbl}'"
+    }
+    let sql = f"INSERT INTO {drv.quote_ident(tbl)} ({cols_sql}) VALUES ({vals_sql})"
+    return CompiledSql(sql: sql, params: params)
+}
+
+fn build_select_hints(q: &Query, table_cols: &[ColumnMeta]) -> [ColumnMeta] {
+    if q.select_cols.is_empty() {
+        return q.joins.is_empty() ? table_cols.copy() : []
+    }
+    let mut hints: [ColumnMeta] = []
+    for raw_sel in &q.select_cols {
+        let trimmed = raw_sel.trim()
+        let up = trimmed.to_upper()
+        let mut out_name = trimmed.copy()
+        let mut lookup_name = trimmed.copy()
+        if let as_pos = up.find(" AS ") {
+            lookup_name = (trimmed.slice(0, as_pos) else "").trim().copy()
+            out_name = (trimmed.slice(as_pos + 4, trimmed.len()) else "").trim().copy()
+        }
+        if let dot = lookup_name.find(".") {
+            lookup_name = (lookup_name.slice(dot + 1, lookup_name.len()) else "").trim().copy()
+            if up.find(" AS ").is_none() {
+                out_name = lookup_name.copy()
+            }
+        }
+        let mut sql_type = str("")
+        for tc in table_cols {
+            if tc.name == lookup_name {
+                sql_type = tc.sql_type.copy()
+                break
+            }
+        }
+        hints.push(ColumnMeta(name: out_name, sql_type: sql_type, is_pk: false))
+    }
+    return hints
+}

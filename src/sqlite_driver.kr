@@ -1,0 +1,204 @@
+import "std/sqlite" as sql3
+
+/// SQLite backend driver for `orm.Db` (backed by `std/sqlite`).
+pub struct SqliteDriver {
+    db: sql3.Db
+    schema_cache: [str: [ColumnMeta]]
+
+    pub fn open(path: &str) -> SqliteDriver fails str {
+        return SqliteDriver(db: try sql3.Db.open(path), schema_cache: [:])
+    }
+
+    pub fn memory() -> SqliteDriver fails str {
+        return SqliteDriver(db: try sql3.Db.open(":memory:"), schema_cache: [:])
+    }
+}
+
+fn bind_sqlite_params(stmt: &mut sql3.Stmt, params: &[SqlValue]) fails str {
+    let mut i = 0usize
+    while i < params.len() {
+        let idx = (i as int) + 1
+        when &params[i] {
+            Null { try stmt.bind_null(idx) }
+            Int(n) { try stmt.bind_int(idx, n) }
+            Float(f) { try stmt.bind_float(idx, f) }
+            Bool(b) { try stmt.bind_int(idx, b ? 1 : 0) }
+            Text(s) { try stmt.bind_text(idx, s) }
+            Json(s) { try stmt.bind_text(idx, s) }
+            Bytes(b) { try stmt.bind_bytes(idx, b) }
+        }
+        i += 1
+    }
+}
+
+fn try_col_int(stmt: &sql3.Stmt, col: int) -> int? {
+    let v = stmt.column_int(col) else _ { return none }
+    return v
+}
+
+fn try_col_float(stmt: &sql3.Stmt, col: int) -> float? {
+    let v = stmt.column_float(col) else _ { return none }
+    return v
+}
+
+fn try_col_text(stmt: &sql3.Stmt, col: int) -> str? {
+    let v = stmt.column_text(col) else _ { return none }
+    return v
+}
+
+fn try_col_bytes(stmt: &sql3.Stmt, col: int) -> [u8]? {
+    let v = stmt.column_bytes(col) else _ { return none }
+    return v
+}
+
+fn read_sqlite_cell(stmt: &sql3.Stmt, col: int, sql_type_hint: &str) -> SqlValue {
+    if stmt.column_is_null(col) {
+        return SqlValue.Null
+    }
+    let hint_up = sql_type_hint.to_upper()
+    if hint_up.contains("BOOL") {
+        if let n = try_col_int(stmt, col) {
+            return SqlValue.Bool(n != 0)
+        }
+    }
+    if hint_up.contains("JSON") {
+        if let s = try_col_text(stmt, col) {
+            return SqlValue.Json(s)
+        }
+    }
+    if let n = try_col_int(stmt, col) {
+        return SqlValue.Int(n)
+    }
+    if let f = try_col_float(stmt, col) {
+        return SqlValue.Float(f)
+    }
+    if let s = try_col_text(stmt, col) {
+        return SqlValue.Text(s)
+    }
+    if let b = try_col_bytes(stmt, col) {
+        return SqlValue.Bytes(b)
+    }
+    return SqlValue.Null
+}
+
+impl Driver for SqliteDriver {
+    fn dialect(&self) -> &str {
+        return "sqlite"
+    }
+
+    fn placeholder(&self, index: usize) -> str {
+        return f"?{index}"
+    }
+
+    fn auto_id_sql(&self) -> &str {
+        return "INTEGER PRIMARY KEY AUTOINCREMENT"
+    }
+
+    fn bool_sql(&self) -> &str {
+        return "BOOLEAN"
+    }
+
+    fn json_sql(&self) -> &str {
+        return "JSON"
+    }
+
+    fn bytes_sql(&self) -> &str {
+        return "BLOB"
+    }
+
+    fn exec_raw(&mut self, sql: &str) fails str {
+        try self.db.exec(sql)
+        self.schema_cache = [:]
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> int fails str {
+        let mut stmt = try self.db.prepare(sql)
+        try bind_sqlite_params(&mut stmt, params)
+        let _ = try stmt.step()
+        return self.db.changes()
+    }
+
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        col_hints: &[ColumnMeta],
+    ) -> [SqlRow] fails str {
+        let mut stmt = try self.db.prepare(sql)
+        try bind_sqlite_params(&mut stmt, params)
+        let col_count = stmt.column_count()
+
+        let inferred = col_hints.is_empty() ? infer_select_names(sql) : []
+        let mut names: [str] = []
+        let mut hints: [str] = []
+        let mut c = 0
+        while c < col_count {
+            let cu = c as usize
+            if cu < col_hints.len() {
+                names.push(col_hints[cu].name.copy())
+                hints.push(col_hints[cu].sql_type.copy())
+            } else if cu < inferred.len() && !inferred[cu].is_empty() {
+                names.push(inferred[cu].copy())
+                hints.push(str(""))
+            } else {
+                names.push(f"col_{c}")
+                hints.push(str(""))
+            }
+            c += 1
+        }
+
+        let mut rows: [SqlRow] = []
+        while try stmt.step() {
+            let mut vals: [SqlValue] = []
+            vals.reserve(col_count as usize)
+            let mut k = 0
+            while k < col_count {
+                vals.push(read_sqlite_cell(&stmt, k, &hints[k as usize]))
+                k += 1
+            }
+            rows.push(SqlRow(columns: names.copy(), values: vals))
+        }
+        return rows
+    }
+
+    fn table_columns(&mut self, table: &str) -> [ColumnMeta] fails str {
+        let valid = try validate_ident(table)
+        if let cached = self.schema_cache.get(&valid) {
+            return cached.copy()
+        }
+        let mut stmt = try self.db.prepare(&f"PRAGMA table_info(\"{valid}\")")
+        let mut cols: [ColumnMeta] = []
+        while try stmt.step() {
+            let name = try stmt.column_text(1)
+            let sql_type = try_col_text(&stmt, 2) else str("TEXT")
+            let pk = (try_col_int(&stmt, 5) else 0) > 0
+            cols.push(ColumnMeta(name: name, sql_type: sql_type, is_pk: pk))
+        }
+        if !cols.is_empty() {
+            self.schema_cache[valid] = cols.copy()
+        }
+        return cols
+    }
+
+    fn insert_returning_id(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        _id_col: &str,
+    ) -> int fails str {
+        let _ = try self.execute(sql, params)
+        return self.db.last_id()
+    }
+
+    fn begin(&mut self) fails str {
+        try self.db.begin_write()
+    }
+
+    fn commit(&mut self) fails str {
+        try self.db.commit()
+    }
+
+    fn rollback(&mut self) fails str {
+        try self.db.rollback()
+    }
+}

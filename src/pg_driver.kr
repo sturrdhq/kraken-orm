@@ -1,0 +1,175 @@
+import "pg"
+
+/// PostgreSQL backend driver for `orm.Db` (backed by `kraken-pg`).
+pub struct PgDriver {
+    client: pg.Client
+    schema_cache: [str: [ColumnMeta]]
+
+    pub fn connect(url: &str) -> PgDriver fails str {
+        let client = pg.connect(url) else err { fail err.display() }
+        return PgDriver(client: client, schema_cache: [:])
+    }
+
+    pub fn connect_config(cfg: &pg.Config) -> PgDriver fails str {
+        let client = pg.Client.connect(cfg) else err { fail err.display() }
+        return PgDriver(client: client, schema_cache: [:])
+    }
+
+    pub fn from_client(client: pg.Client) -> PgDriver {
+        return PgDriver(client: client, schema_cache: [:])
+    }
+
+    /// Exposes the underlying `pg.Client` for Postgres-specific features (`LISTEN`/`NOTIFY`, `COPY`, batches).
+    pub fn client_mut(&mut self) -> &mut pg.Client from self {
+        return &mut self.client
+    }
+}
+
+fn to_pg_params(params: &[SqlValue]) -> [pg.Param] {
+    let mut out: [pg.Param] = []
+    out.reserve(params.len())
+    for p in params {
+        let converted = when p {
+            Null { pg.null() }
+            Int(n) { pg.num(n) }
+            Float(f) { pg.decimal(f) }
+            Bool(b) { pg.flag(b) }
+            Text(s) { pg.text(s) }
+            Json(s) { pg.json_str(s) }
+            Bytes(b) { pg.bytes(b) }
+        }
+        out.push(converted)
+    }
+    return out
+}
+
+fn pg_row_to_sql_row(row: &pg.Row) -> SqlRow {
+    let mut vals: [SqlValue] = []
+    vals.reserve(row.values.len())
+    let mut i = 0usize
+    while i < row.values.len() {
+        let oid = i < row.type_oids.len() ? row.type_oids[i] : pg.OID_TEXT
+        let cell = row.get_str(i)
+        let sv = if let s = cell {
+            if oid == pg.OID_BOOL {
+                if let b = row.get_bool(i) { SqlValue.Bool(b) } else { SqlValue.Text(s.copy()) }
+            } else if oid == pg.OID_INT2 ||
+                oid == pg.OID_INT4 ||
+                oid == pg.OID_INT8 ||
+                oid == pg.OID_OID
+            {
+                if let n = s.parse_int() { SqlValue.Int(n) } else { SqlValue.Text(s.copy()) }
+            } else if oid == pg.OID_FLOAT4 || oid == pg.OID_FLOAT8 {
+                if let f = s.parse_float() { SqlValue.Float(f) } else { SqlValue.Text(s.copy()) }
+            } else if oid == pg.OID_BYTEA {
+                if let b = row.get_bytes(i) { SqlValue.Bytes(b) } else { SqlValue.Text(s.copy()) }
+            } else if oid == pg.OID_JSON || oid == pg.OID_JSONB {
+                SqlValue.Json(s.copy())
+            } else {
+                SqlValue.Text(s.copy())
+            }
+        } else {
+            SqlValue.Null
+        }
+        vals.push(sv)
+        i += 1
+    }
+    return SqlRow(columns: row.columns.copy(), values: vals)
+}
+
+impl Driver for PgDriver {
+    fn dialect(&self) -> &str {
+        return "postgres"
+    }
+
+    fn placeholder(&self, index: usize) -> str {
+        return f"${index}"
+    }
+
+    fn auto_id_sql(&self) -> &str {
+        return "BIGSERIAL PRIMARY KEY"
+    }
+
+    fn bool_sql(&self) -> &str {
+        return "BOOLEAN"
+    }
+
+    fn json_sql(&self) -> &str {
+        return "JSONB"
+    }
+
+    fn bytes_sql(&self) -> &str {
+        return "BYTEA"
+    }
+
+    fn exec_raw(&mut self, sql: &str) fails str {
+        let _ = self.client.exec(sql) else err { fail err.display() }
+        self.schema_cache = [:]
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> int fails str {
+        let pg_params = to_pg_params(params)
+        return self.client.execute(sql, &pg_params) else err { fail err.display() }
+    }
+
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        _col_hints: &[ColumnMeta],
+    ) -> [SqlRow] fails str {
+        let pg_params = to_pg_params(params)
+        let res = self.client.query(sql, &pg_params) else err { fail err.display() }
+        let mut out: [SqlRow] = []
+        out.reserve(res.rows.len())
+        for r in &res.rows {
+            out.push(pg_row_to_sql_row(r))
+        }
+        return out
+    }
+
+    fn table_columns(&mut self, table: &str) -> [ColumnMeta] fails str {
+        let valid = try validate_ident(table)
+        if let cached = self.schema_cache.get(&valid) {
+            return cached.copy()
+        }
+        let sql = "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = $1 ORDER BY ordinal_position"
+        let res = self.client.query(sql, &[pg.text(&valid)]) else err { fail err.display() }
+        let mut cols: [ColumnMeta] = []
+        for r in &res.rows {
+            let name = (r.get_str(0) else "").copy()
+            let dt = (r.get_str(1) else "text").copy()
+            cols.push(ColumnMeta(name: name, sql_type: dt, is_pk: false))
+        }
+        if !cols.is_empty() {
+            self.schema_cache[valid] = cols.copy()
+        }
+        return cols
+    }
+
+    fn insert_returning_id(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        id_col: &str,
+    ) -> int fails str {
+        let valid_id = try validate_ident(id_col)
+        let full_sql = f"{sql} RETURNING \"{valid_id}\""
+        let pg_params = to_pg_params(params)
+        let row = self.client.query_one(&full_sql, &pg_params) else err { fail err.display() }
+        let id = row.get_int(0) else { fail str("INSERT RETURNING did not return an integer ID") }
+        return id
+    }
+
+    fn begin(&mut self) fails str {
+        self.client.begin() else err { fail err.display() }
+    }
+
+    fn commit(&mut self) fails str {
+        self.client.commit() else err { fail err.display() }
+    }
+
+    fn rollback(&mut self) fails str {
+        self.client.rollback() else err { fail err.display() }
+    }
+}

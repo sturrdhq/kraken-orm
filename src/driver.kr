@@ -1,0 +1,133 @@
+/// Pluggable relational database backend interface.
+/// Implement this trait to connect any SQL database (PostgreSQL, SQLite, MySQL, DuckDB, etc.) to `orm.Db`.
+pub trait Driver {
+    /// Short dialect name such as `"sqlite"`, `"postgres"`, or `"mysql"`.
+    fn dialect(&self) -> &str
+
+    /// Parameter placeholder for 1-based parameter position (`?1` for SQLite, `$1` for Postgres, `?` for MySQL).
+    fn placeholder(&self, index: usize) -> str
+
+    /// Quotes a validated identifier (`"name"` by default; override to backticks for MySQL).
+    fn quote_ident(&self, name: &str) -> str {
+        return f"\"{name}\""
+    }
+
+    /// Column DDL type for auto-increment integer primary keys.
+    fn auto_id_sql(&self) -> &str {
+        return "INTEGER PRIMARY KEY AUTOINCREMENT"
+    }
+
+    /// Column DDL type for boolean columns.
+    fn bool_sql(&self) -> &str {
+        return "BOOLEAN"
+    }
+
+    /// Column DDL type for JSON columns.
+    fn json_sql(&self) -> &str {
+        return "TEXT"
+    }
+
+    /// Column DDL type for binary columns.
+    fn bytes_sql(&self) -> &str {
+        return "BLOB"
+    }
+
+    /// Executes one or more DDL or SQL statements without returning rows.
+    fn exec_raw(&mut self, sql: &str) fails str
+
+    /// Executes a parameterized DML statement and returns the number of rows affected.
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> int fails str
+
+    /// Executes a parameterized query and returns typed `SqlRow`s.
+    /// `col_hints` provides expected column names and SQL types when known.
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        col_hints: &[ColumnMeta],
+    ) -> [SqlRow] fails str
+
+    /// Returns column metadata for `table` in column order.
+    fn table_columns(&mut self, table: &str) -> [ColumnMeta] fails str
+
+    /// Executes an `INSERT` statement and returns the generated integer primary key (`id_col`).
+    fn insert_returning_id(&mut self, sql: &str, params: &[SqlValue], id_col: &str) -> int fails str
+
+    fn begin(&mut self) fails str
+
+    fn commit(&mut self) fails str
+
+    fn rollback(&mut self) fails str
+}
+
+/// Validates and quotes either a column name (`"age"`) or a qualified table.column (`"users"."age"`),
+/// as well as `"*"` or `"users".*` and `"col AS alias"`.
+pub fn quote_col_ref[D: Driver](drv: &D, expr: &str) -> str fails str {
+    let trimmed = expr.trim()
+    if trimmed == "*" {
+        return str("*")
+    }
+    // Support simple "col AS alias" or "table.col AS alias"
+    let upper = trimmed.to_upper()
+    if let as_pos = upper.find(" AS ") {
+        let left = (trimmed.slice(0, as_pos) else "").trim()
+        let right = (trimmed.slice(as_pos + 4, trimmed.len()) else "").trim()
+        let q_left = try quote_col_part(drv, left)
+        let alias = try validate_ident(right)
+        return f"{q_left} AS {drv.quote_ident(&alias)}"
+    }
+    return try quote_col_part(drv, trimmed)
+}
+
+fn quote_col_part[D: Driver](drv: &D, part: &str) -> str fails str {
+    if let dot = part.find(".") {
+        let left = part.slice(0, dot) else ""
+        let right = part.slice(dot + 1, part.len()) else ""
+        let t = try validate_ident(left)
+        if right == "*" {
+            return f"{drv.quote_ident(&t)}.*"
+        }
+        let c = try validate_ident(right)
+        return f"{drv.quote_ident(&t)}.{drv.quote_ident(&c)}"
+    }
+    let c = try validate_ident(part)
+    return drv.quote_ident(&c)
+}
+
+/// Extracts simple column/alias names from a `SELECT ... FROM` statement (fallback for raw SQLite queries).
+pub fn infer_select_names(sql: &str) -> [str] {
+    let s = sql.trim()
+    let up = s.to_upper()
+    if !up.starts_with("SELECT ") {
+        return []
+    }
+    let from_pos = up.find(" FROM ") else s.len()
+    let proj = (s.slice(7, from_pos) else "").trim()
+    if proj.is_empty() || proj == "*" {
+        return []
+    }
+    let mut names: [str] = []
+    for raw_item in proj.split(",") {
+        let item = raw_item.trim()
+        let item_up = item.to_upper()
+        if let as_pos = item_up.find(" AS ") {
+            let alias = strip_quotes((item.slice(as_pos + 4, item.len()) else "").trim())
+            names.push(alias)
+        } else if let dot = item.find(".") {
+            let col = strip_quotes((item.slice(dot + 1, item.len()) else "").trim())
+            names.push(col)
+        } else {
+            names.push(strip_quotes(item))
+        }
+    }
+    return names
+}
+
+fn strip_quotes(s: &str) -> str {
+    let mut out = s.trim()
+    if let a = out.strip_prefix("\"") { out = a }
+    if let b = out.strip_suffix("\"") { out = b }
+    if let a = out.strip_prefix("`") { out = a }
+    if let b = out.strip_suffix("`") { out = b }
+    return out.copy()
+}

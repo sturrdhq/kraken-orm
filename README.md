@@ -1,0 +1,74 @@
+# orm
+
+Simple, database-agnostic ORM and query builder for Kraken. Works out of the box with **SQLite** and **PostgreSQL**, and lets any other relational database plug in by implementing the `Driver` trait. Plain Kraken structs go in and come out with zero macros or manual row mapping.
+
+## Add to a project
+
+```sh
+kraken add github.com/sturrdhq/kraken-orm
+```
+
+## Example
+
+```kraken
+import "orm"
+
+struct User {
+    id: int
+    name: str
+    email: str
+    age: int
+    active: bool
+    tags: [str]
+}
+
+fn main() fails str {
+    // Switch between SQLite and PostgreSQL by changing one line:
+    let mut db = try orm.memory()
+    // let mut db = try orm.postgres("postgres://postgres:secret@127.0.0.1:5432/mydb")
+
+    let schema = orm.table("users")
+        .id("id")
+        .text("name")
+        .unique_text("email")
+        .int("age")
+        .bool("active")
+        .json("tags")
+    try db.create_table(&schema)
+
+    // Auto-increment insert returns the new ID
+    let id = try db.create("users", &User(
+        id: 0,
+        name: str("Ada"),
+        email: str("ada@example.com"),
+        age: 36,
+        active: true,
+        tags: [str("admin"), str("founder")],
+    ))
+
+    // Query back typed structs directly
+    let ada: User? = try db.find("users", id)
+    let adults: [User] = try db.get(
+        &orm.from("users")
+            .where_eq("active", true)
+            .where_gt("age", 18)
+            .order_asc("name")
+            .limit(10),
+    )
+
+    // Update, delete, count, and auto-rollback transactions
+    let _ = try db.update(&orm.from("users").where_eq("id", id).set("age", 37))
+    try db.tx(|tx| {
+        let _ = try tx.delete(&orm.from("users").where_eq("active", false))
+    })
+    print(ada.is_some(), adults.len(), try db.count("users"))
+}
+```
+
+## Features
+
+- **Zero-boilerplate struct mapping:** `insert`, `create` (auto-ID), `insert_many`, `save` (upsert), `find`, `find_by`, `all`, `get`, `first`, `one` work on any plain Kraken struct.
+- **Database-agnostic `Driver` trait:** Ships with `SqliteDriver` (`orm.sqlite`, `orm.memory`) and `PgDriver` (`orm.postgres`, `orm.postgres_config`), and accepts any custom driver via `orm.open(my_driver)`.
+- **Fluent, SQL-injection-safe query builder (`orm.from`):** `select`, `distinct`, `where_eq`/`ne`/`gt`/`gte`/`lt`/`lte`/`like`/`in`/`null`/`not_null`/`raw`, `join`, `left_join`, `group_by`, `order_asc`/`desc`, `limit`, `offset`, `page`, and `set`/`set_null`.
+- **Portable schema builder & migrations:** `orm.table("...")` generates SQLite or PostgreSQL DDL automatically (including foreign keys and indexes), and `db.migrate(&migrations)` tracks applied migrations idempotently inside transactions.
+- **Transactions & raw SQL escape hatch:** `db.tx(|tx| ...)` commits on success and rolls back automatically on error; `db.raw_query`, `db.raw_exec`, and `db.raw_as[T]` support `?` placeholders rewritten per dialect.

@@ -1,0 +1,260 @@
+import "std/encoding"
+import "std/json"
+
+/// Database-agnostic SQL parameter / cell value.
+pub enum SqlValue {
+    Null
+    Int(int)
+    Float(float)
+    Bool(bool)
+    Text(str)
+    Bytes([u8])
+    Json(str)
+
+    pub fn is_null(&self) -> bool {
+        return when self {
+            Null { true }
+            _ { false }
+        }
+    }
+
+    pub fn as_int(&self) -> int? {
+        return when self {
+            Int(n) { n }
+            Bool(b) { b ? 1 : 0 }
+            Text(s) { s.parse_int() }
+            _ { none }
+        }
+    }
+
+    pub fn as_float(&self) -> float? {
+        return when self {
+            Float(f) { f }
+            Int(n) { n as float }
+            Text(s) { s.parse_float() }
+            _ { none }
+        }
+    }
+
+    pub fn as_bool(&self) -> bool? {
+        return when self {
+            Bool(b) { b }
+            Int(n) { n != 0 }
+            Text(s) {
+                when s {
+                    "t" | "true" | "TRUE" | "1" { true }
+                    "f" | "false" | "FALSE" | "0" { false }
+                    _ { none }
+                }
+            }
+            _ { none }
+        }
+    }
+
+    pub fn as_str(&self) -> str? {
+        return when self {
+            Text(s) { s.copy() }
+            Json(s) { s.copy() }
+            Int(n) { f"{n}" }
+            Float(f) { f"{f}" }
+            Bool(b) { b ? str("true") : str("false") }
+            _ { none }
+        }
+    }
+
+    pub fn as_bytes(&self) -> [u8]? {
+        return when self {
+            Bytes(b) { b.copy() }
+            Text(s) {
+                let mut out: [u8] = []
+                for b in s.bytes() { out.push(b) }
+                out
+            }
+            _ { none }
+        }
+    }
+
+    pub fn to_json(&self) -> json.Json {
+        return when self {
+            Null { json.Json.Null }
+            Int(n) { json.Json.Int(n) }
+            Float(f) { json.Json.Num(f) }
+            Bool(b) { json.Json.Bool(b) }
+            Text(s) { json.Json.Str(s.copy()) }
+            Bytes(b) { json.Json.Str(encoding.encode_base64(b)) }
+            Json(raw) { json.parse(raw) else _ { json.Json.Str(raw.copy()) } }
+        }
+    }
+}
+
+/// Converts any plain Kraken value (`int`, `float`, `bool`, `&str`, `str`, `none`, list, or struct)
+/// into a typed `SqlValue`.
+pub fn val[V](v: V) -> SqlValue {
+    let raw = json.stringify(&v)
+    let parsed: json.Json = json.parse(&raw) else _ { return SqlValue.Text(raw) }
+    return json_to_sql_value(&parsed)
+}
+
+pub fn null() -> SqlValue {
+    return SqlValue.Null
+}
+
+pub fn bytes(data: &[u8]) -> SqlValue {
+    let mut out: [u8] = []
+    out.reserve(data.len())
+    for b in data { out.push(b) }
+    return SqlValue.Bytes(out)
+}
+
+pub fn json_val(raw: &str) -> SqlValue {
+    return SqlValue.Json(raw.copy())
+}
+
+pub fn json_to_sql_value(j: &json.Json) -> SqlValue {
+    return when j {
+        Null { SqlValue.Null }
+        Bool(b) { SqlValue.Bool(b) }
+        Int(n) { SqlValue.Int(n) }
+        Num(f) { SqlValue.Float(f) }
+        Str(s) { SqlValue.Text(s.copy()) }
+        _ { SqlValue.Json(j.to_text()) }
+    }
+}
+
+/// One field name and value extracted from a Kraken struct.
+pub struct FieldPair {
+    pub name: str
+    pub value: SqlValue
+}
+
+/// Extracts column names and typed values from any plain Kraken struct.
+pub fn struct_to_fields[T](record: &T) -> [FieldPair] fails str {
+    let raw = json.stringify(record)
+    let parsed: json.Json = try json.parse(&raw)
+    let members = parsed.as_object() else {
+        fail str("ORM record must be a struct (JSON object)")
+    }
+    let mut out: [FieldPair] = []
+    out.reserve(members.len())
+    for m in members {
+        out.push(FieldPair(name: m.name.copy(), value: json_to_sql_value(&m.value)))
+    }
+    return out
+}
+
+/// Column metadata returned by `Driver.table_columns`.
+pub struct ColumnMeta {
+    pub name: str
+    pub sql_type: str
+    pub is_pk: bool
+}
+
+/// Database-agnostic result row with simple column getters and direct struct decoding (`decode[T]`).
+pub struct SqlRow {
+    pub columns: [str]
+    pub values: [SqlValue]
+
+    pub fn len(&self) -> usize { return self.values.len() }
+
+    pub fn is_empty(&self) -> bool { return self.values.is_empty() }
+
+    pub fn index_of(&self, name: &str) -> usize? {
+        let mut i = 0usize
+        while i < self.columns.len() {
+            if self.columns[i] == name {
+                return i
+            }
+            i += 1
+        }
+        return none
+    }
+
+    pub fn get(&self, idx: usize) -> &SqlValue? from self {
+        return self.values.get(idx)
+    }
+
+    pub fn is_null(&self, name: &str) -> bool {
+        let idx = self.index_of(name) else { return true }
+        let v = self.values.get(idx) else { return true }
+        return v.is_null()
+    }
+
+    pub fn int(&self, name: &str) -> int? {
+        let idx = self.index_of(name) else { return none }
+        let v = self.values.get(idx) else { return none }
+        return v.as_int()
+    }
+
+    pub fn float(&self, name: &str) -> float? {
+        let idx = self.index_of(name) else { return none }
+        let v = self.values.get(idx) else { return none }
+        return v.as_float()
+    }
+
+    pub fn bool(&self, name: &str) -> bool? {
+        let idx = self.index_of(name) else { return none }
+        let v = self.values.get(idx) else { return none }
+        return v.as_bool()
+    }
+
+    pub fn str(&self, name: &str) -> str? {
+        let idx = self.index_of(name) else { return none }
+        let v = self.values.get(idx) else { return none }
+        return v.as_str()
+    }
+
+    pub fn bytes(&self, name: &str) -> [u8]? {
+        let idx = self.index_of(name) else { return none }
+        let v = self.values.get(idx) else { return none }
+        return v.as_bytes()
+    }
+
+    pub fn to_json(&self) -> json.Json {
+        let mut members: [json.Member] = []
+        members.reserve(self.columns.len())
+        let mut i = 0usize
+        while i < self.columns.len() && i < self.values.len() {
+            members.push(json.Member(
+                name: self.columns[i].copy(),
+                value: self.values[i].to_json(),
+            ))
+            i += 1
+        }
+        return json.Json.Object(members)
+    }
+
+    /// Decodes this row directly into any plain Kraken struct `T`.
+    pub fn decode[T](&self) -> T fails str {
+        let text = self.to_json().to_text()
+        let out: T = json.parse(&text) else err {
+            fail f"failed to decode row into struct: {err}"
+        }
+        return out
+    }
+}
+
+/// Validates a plain SQL identifier (`a-z`, `A-Z`, `0-9`, `_`, starting with letter or `_`).
+pub fn validate_ident(name: &str) -> str fails str {
+    let bs = name.bytes()
+    if bs.is_empty() || bs.len() > 63 {
+        fail f"invalid SQL identifier '{name}'"
+    }
+    let b0 = bs[0]
+    let ok0 = (b0 >= 'a' && b0 <= 'z') || (b0 >= 'A' && b0 <= 'Z') || b0 == '_'
+    if !ok0 {
+        fail f"invalid SQL identifier '{name}'"
+    }
+    let mut i = 1usize
+    while i < bs.len() {
+        let b = bs[i]
+        let ok = (b >= 'a' && b <= 'z') ||
+            (b >= 'A' && b <= 'Z') ||
+            (b >= '0' && b <= '9') ||
+            b == '_'
+        if !ok {
+            fail f"invalid SQL identifier '{name}'"
+        }
+        i += 1
+    }
+    return name.copy()
+}

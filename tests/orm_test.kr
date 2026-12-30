@@ -1,0 +1,1095 @@
+import "orm"
+import { ColumnMeta, Driver, SqlRow, SqlValue, SqliteDriver } from "orm"
+import "pg"
+import "std/fs"
+import "std/os"
+import "std/path"
+
+struct Profile {
+    city: str
+    verified: bool
+}
+
+struct User {
+    id: int
+    name: str
+    email: str
+    age: int
+    score: float
+    active: bool
+    bio: str?
+    tags: [str]
+    profile: Profile
+}
+
+struct Order {
+    id: int
+    user_id: int
+    item: str
+    total: int
+}
+
+struct OrderSummary {
+    user_name: str
+    item: str
+    total: int
+}
+
+struct CountRow {
+    total: int
+}
+
+fn live_pg_config() -> pg.Config? {
+    let url = os.env("KRAKEN_PG_TEST_URL") else { return none }
+    let mut cfg = pg.Config.parse_url(&url) else _ { return none }
+    if let ca_path = os.env("KRAKEN_PG_TEST_CA_PEM") {
+        if !ca_path.is_empty() {
+            let pem = fs.read_file(&ca_path) else _ { return none }
+            cfg = cfg.with_ca_pem(&pem)
+        }
+    }
+    return cfg
+}
+
+/// Custom 3rd-party Driver demonstrating MySQL-style backtick identifiers and `?` placeholders.
+struct MysqlMockDriver {
+    pub recorded_sql: [str]
+    pub recorded_param_counts: [usize]
+    pub canned_rows: [SqlRow]
+
+    fn new() -> MysqlMockDriver {
+        return MysqlMockDriver(recorded_sql: [], recorded_param_counts: [], canned_rows: [])
+    }
+}
+
+impl Driver for MysqlMockDriver {
+    fn dialect(&self) -> &str { return "mysql" }
+
+    fn placeholder(&self, _index: usize) -> str { return str("?") }
+
+    fn quote_ident(&self, name: &str) -> str { return f"`{name}`" }
+
+    fn auto_id_sql(&self) -> &str { return "BIGINT AUTO_INCREMENT PRIMARY KEY" }
+
+    fn bool_sql(&self) -> &str { return "TINYINT(1)" }
+
+    fn json_sql(&self) -> &str { return "JSON" }
+
+    fn bytes_sql(&self) -> &str { return "LONGBLOB" }
+
+    fn exec_raw(&mut self, sql: &str) fails str {
+        self.recorded_sql.push(sql.copy())
+    }
+
+    fn execute(&mut self, sql: &str, params: &[SqlValue]) -> int fails str {
+        self.recorded_sql.push(sql.copy())
+        self.recorded_param_counts.push(params.len())
+        return 1
+    }
+
+    fn query(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        _col_hints: &[ColumnMeta],
+    ) -> [SqlRow] fails str {
+        self.recorded_sql.push(sql.copy())
+        self.recorded_param_counts.push(params.len())
+        return self.canned_rows.copy()
+    }
+
+    fn table_columns(&mut self, _table: &str) -> [ColumnMeta] fails str {
+        return [
+            ColumnMeta(name: str("id"), sql_type: str("BIGINT"), is_pk: true),
+            ColumnMeta(name: str("item"), sql_type: str("TEXT"), is_pk: false),
+            ColumnMeta(name: str("total"), sql_type: str("INT"), is_pk: false),
+            ColumnMeta(name: str("user_id"), sql_type: str("INT"), is_pk: false),
+        ]
+    }
+
+    fn insert_returning_id(
+        &mut self,
+        sql: &str,
+        params: &[SqlValue],
+        _id_col: &str,
+    ) -> int fails str {
+        self.recorded_sql.push(sql.copy())
+        self.recorded_param_counts.push(params.len())
+        return 99
+    }
+
+    fn begin(&mut self) fails str { self.recorded_sql.push(str("BEGIN")) }
+
+    fn commit(&mut self) fails str { self.recorded_sql.push(str("COMMIT")) }
+
+    fn rollback(&mut self) fails str { self.recorded_sql.push(str("ROLLBACK")) }
+}
+
+fn user_schema(table_name: &str) -> orm.TableSchema {
+    return orm
+        .table(table_name)
+        .id("id")
+        .text("name")
+        .unique_text("email")
+        .int("age")
+        .float("score")
+        .bool("active")
+        .nullable_text("bio")
+        .json("tags")
+        .json("profile")
+        .index(&["active", "age"])
+}
+
+fn order_schema(order_table: &str, user_table: &str) -> orm.TableSchema {
+    return orm
+        .table(order_table)
+        .id("id")
+        .references("user_id", user_table, "id")
+        .text("item")
+        .int("total")
+}
+
+fn sample_users() -> [User] {
+    return [
+        User(
+            id: 0,
+            name: str("Ada"),
+            email: str("ada@example.com"),
+            age: 36,
+            score: 98.5,
+            active: true,
+            bio: str("Analytical Engine pioneer"),
+            tags: [str("math"), str("founder")],
+            profile: Profile(city: str("London"), verified: true),
+        ),
+        User(
+            id: 0,
+            name: str("Grace"),
+            email: str("grace@example.com"),
+            age: 85,
+            score: 99.75,
+            active: true,
+            bio: none,
+            tags: [str("compiler"), str("navy")],
+            profile: Profile(city: str("New York"), verified: true),
+        ),
+        User(
+            id: 0,
+            name: str("Alan"),
+            email: str("alan@example.com"),
+            age: 41,
+            score: 95.0,
+            active: false,
+            bio: str("Enigma breaker"),
+            tags: [str("crypto")],
+            profile: Profile(city: str("Manchester"), verified: false),
+        ),
+    ]
+}
+
+// =========================================================================
+// Unit, Dialect & Pluggable Custom Driver Tests
+// =========================================================================
+
+test "orm.val converts plain values and SqlRow.decode decodes structs" {
+    assert((orm.val(42).as_int() else 0) == 42)
+    assert((orm.val(3.5).as_float() else 0.0) == 3.5)
+    assert(orm.val(true).as_bool() else false)
+    assert((orm.val("hello").as_str() else "") == "hello")
+    let empty_opt: str? = none
+    assert(orm.val(empty_opt).is_null())
+    assert((orm.bytes(&[1u8, 2u8, 3u8]).as_bytes() else []) == [1u8, 2u8, 3u8])
+
+    let row = SqlRow(
+        columns: [str("id"), str("user_id"), str("item"), str("total")],
+        values: [SqlValue.Int(5), SqlValue.Int(2), SqlValue.Text(str("Book")), SqlValue.Int(25)],
+    )
+    assert((row.int("id") else 0) == 5 && (row.str("item") else "") == "Book")
+    let ord: Order = row.decode() else err {
+        assert(false, f"decode failed: {err}")
+        return
+    }
+    assert(ord.id == 5 && ord.user_id == 2 && ord.item == "Book" && ord.total == 25)
+}
+
+test "validate_ident accepts safe names and rejects SQL injection attempts" {
+    for good in ["users", "_orm_migrations", "order_items_2"] {
+        assert((orm.validate_ident(good) else _ { str("") }) == good)
+    }
+    for bad in ["", "1bad", "users; DROP TABLE x", "a-b", "a b", "bad'quote", "bad\"quote"] {
+        let mut rejected = false
+        let _ = orm.validate_ident(bad) else _ {
+            rejected = true
+            str("")
+        }
+        assert(rejected, f"expected '{bad}' to be rejected")
+    }
+}
+
+test "TableSchema renders dialect-specific DDL for SQLite and custom MySQL drivers" {
+    let schema = orm
+        .table("accounts")
+        .id("id")
+        .unique_text("email")
+        .bool("active")
+        .json("meta")
+        .bytes("avatar")
+        .index(&["active"])
+
+    let sq = SqliteDriver.memory() else _ {
+        assert(false)
+        return
+    }
+    let sq_ddl = schema.to_sql(&sq) else _ {
+        assert(false)
+        return
+    }
+    assert(sq_ddl.len() == 2)
+    assert(sq_ddl[0].contains("INTEGER PRIMARY KEY AUTOINCREMENT"))
+    assert(sq_ddl[0].contains("\"meta\" JSON NOT NULL"))
+    assert(sq_ddl[0].contains("\"avatar\" BLOB NOT NULL"))
+    assert(sq_ddl[1].contains("CREATE INDEX IF NOT EXISTS \"idx_accounts_active\""))
+
+    let my = MysqlMockDriver.new()
+    let my_ddl = schema.to_sql(&my) else _ {
+        assert(false)
+        return
+    }
+    assert(my_ddl[0].contains("`accounts`"))
+    assert(my_ddl[0].contains("BIGINT AUTO_INCREMENT PRIMARY KEY"))
+    assert(my_ddl[0].contains("`active` TINYINT(1) NOT NULL"))
+    assert(my_ddl[0].contains("`avatar` LONGBLOB NOT NULL"))
+}
+
+test "Query compiler generates dialect-specific SQL, placeholders, where_raw, where_in, JOIN, and pagination" {
+    let my = MysqlMockDriver.new()
+    let q = orm
+        .from("users")
+        .select(&["users.name AS user_name", "orders.total"])
+        .distinct()
+        .join("orders", "users.id", "orders.user_id")
+        .where_eq("users.active", true)
+        .where_in("users.id", &[orm.val(1), orm.val(2)])
+        .where_not_null("users.bio")
+        .where_raw("orders.total BETWEEN ? AND ?", &[orm.val(10), orm.val(100)])
+        .order_desc("orders.total")
+        .page(2, 15)
+
+    let compiled = q.build_select(&my, &[]) else err {
+        assert(false, f"build_select failed: {err}")
+        return
+    }
+    assert(compiled.sql.contains("SELECT DISTINCT `users`.`name` AS `user_name`, `orders`.`total`"))
+    assert(compiled.sql.contains("INNER JOIN `orders` ON `users`.`id` = `orders`.`user_id`"))
+    assert(compiled.sql.contains("`users`.`active` = ?"))
+    assert(compiled.sql.contains("`users`.`id` IN (?, ?)"))
+    assert(compiled.sql.contains("`users`.`bio` IS NOT NULL"))
+    assert(compiled.sql.contains("(orders.total BETWEEN ? AND ?)"))
+    assert(compiled.sql.contains("ORDER BY `orders`.`total` DESC LIMIT 15 OFFSET 15"))
+    assert(compiled.params.len() == 5)
+
+    // Empty where_in safely compiles to `1 = 0` instead of invalid `IN ()`
+    let empty_in = orm.from("users").where_in("id", &[]).build_select(&my, &[]) else _ {
+        assert(false)
+        return
+    }
+    assert(empty_in.sql.contains("WHERE 1 = 0"))
+}
+
+test "custom 3rd-party Driver plugs into orm.open and runs CRUD, queries, and transactions" {
+    let mut mock = MysqlMockDriver.new()
+    mock.canned_rows.push(SqlRow(
+        columns: [str("id"), str("user_id"), str("item"), str("total")],
+        values: [
+            SqlValue.Int(99),
+            SqlValue.Int(1),
+            SqlValue.Text(str("Keyboard")),
+            SqlValue.Int(150),
+        ],
+    ))
+
+    let mut db = orm.open(mock)
+    assert(db.dialect() == "mysql")
+
+    let new_id = db.create(
+        "orders",
+        &Order(id: 0, user_id: 1, item: str("Keyboard"), total: 150),
+    ) else err {
+        assert(false, f"custom driver create failed: {err}")
+        return
+    }
+    assert(new_id == 99)
+
+    let found: Order? = db.find("orders", 99) else _ {
+        assert(false)
+        return
+    }
+    let o = found else {
+        assert(false)
+        return
+    }
+    assert(o.id == 99 && o.item == "Keyboard" && o.total == 150)
+
+    let _ = db.update(&orm.from("orders").where_eq("id", 99).set("total", 175)) else _ {
+        assert(false)
+        0
+    }
+    let _ = db.delete(&orm.from("orders").where_eq("id", 99)) else _ {
+        assert(false)
+        0
+    }
+
+    let recorded = &db.driver().recorded_sql
+    assert(recorded[0].starts_with("INSERT INTO `orders`"))
+    assert(recorded[1].contains("WHERE `id` = ?"))
+    assert(recorded[2].starts_with("UPDATE `orders` SET `total` = ? WHERE `id` = ?"))
+    assert(recorded[3].starts_with("DELETE FROM `orders` WHERE `id` = ?"))
+}
+
+// =========================================================================
+// SQLite End-to-End Tests
+// =========================================================================
+
+test "SQLite: create_table, auto-ID create, find, find_by, all, count, and nested JSON/bool/nullable structs" {
+    let mut db = orm.memory() else err {
+        assert(false, f"memory db failed: {err}")
+        return
+    }
+    assert(db.dialect() == "sqlite")
+    db.create_table(&user_schema("users")) else err {
+        assert(false, f"create_table failed: {err}")
+        return
+    }
+
+    let samples = sample_users()
+    let id1 = db.create("users", &samples[0]) else err {
+        assert(false, f"create 1 failed: {err}")
+        return
+    }
+    let id2 = db.create("users", &samples[1]) else err {
+        assert(false, f"create 2 failed: {err}")
+        return
+    }
+    let id3 = db.create("users", &samples[2]) else err {
+        assert(false, f"create 3 failed: {err}")
+        return
+    }
+    assert(id1 == 1 && id2 == 2 && id3 == 3)
+    assert((db.count("users") else 0) == 3)
+
+    let ada: User? = db.find("users", id1) else err {
+        assert(false, f"find failed: {err}")
+        return
+    }
+    let u1 = ada else {
+        assert(false)
+        return
+    }
+    assert(
+        u1.id == 1 &&
+            u1.name == "Ada" &&
+            u1.age == 36 &&
+            u1.score == 98.5 &&
+            u1.active &&
+            (u1.bio else "") == "Analytical Engine pioneer" &&
+            u1.tags == ["math", "founder"] &&
+            u1.profile.city == "London" &&
+            u1.profile.verified,
+    )
+
+    let grace: User? = db.find_by("users", "email", "grace@example.com") else _ {
+        assert(false)
+        return
+    }
+    let u2 = grace else {
+        assert(false)
+        return
+    }
+    assert(u2.name == "Grace" && u2.bio.is_none() && u2.active)
+
+    let alan: User? = db.find("users", id3) else _ {
+        assert(false)
+        return
+    }
+    let u3 = alan else {
+        assert(false)
+        return
+    }
+    assert(!u3.active && !u3.profile.verified)
+
+    let everyone: [User] = db.all("users") else _ {
+        assert(false)
+        return
+    }
+    assert(everyone.len() == 3)
+}
+
+test "SQLite: insert_many and save upsert (insert new + update existing)" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    db.create_table(
+        &orm.table("orders").int_pk("id").int("user_id").text("item").int("total"),
+    ) else _ {
+        assert(false)
+        return
+    }
+
+    let inserted = db.insert_many(
+        "orders",
+        &[
+            Order(id: 10, user_id: 1, item: str("Mouse"), total: 40),
+            Order(id: 11, user_id: 1, item: str("Monitor"), total: 300),
+        ],
+    ) else _ {
+        assert(false)
+        0
+    }
+    assert(inserted == 2)
+
+    // save updates existing ID 10
+    db.save("orders", &Order(id: 10, user_id: 1, item: str("Pro Mouse"), total: 65)) else err {
+        assert(false, f"save update failed: {err}")
+        return
+    }
+    let o10: Order? = db.find("orders", 10) else _ {
+        assert(false)
+        return
+    }
+    let got10 = o10 else {
+        assert(false)
+        return
+    }
+    assert(got10.item == "Pro Mouse" && got10.total == 65)
+
+    // save inserts new ID 12
+    db.save("orders", &Order(id: 12, user_id: 2, item: str("Cable"), total: 15)) else err {
+        assert(false, f"save insert failed: {err}")
+        return
+    }
+    assert((db.count("orders") else 0) == 3)
+}
+
+test "SQLite: full query filter suite, ordering, pagination, first, one, exists" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&user_schema("users")) else _ {
+        assert(false)
+        return
+    }
+    for u in &sample_users() {
+        let _ = db.create("users", u) else _ {
+            assert(false)
+            0
+        }
+    }
+
+    // where_eq + where_gt + order_desc
+    let active_seniors: [User] = db.get(
+        &orm.from("users").where_eq("active", true).where_gt("age", 40).order_desc("age"),
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(active_seniors.len() == 1 && active_seniors[0].name == "Grace")
+
+    // where_ne + where_lte + where_gte
+    let mid: [User] = db.get(
+        &orm
+            .from("users")
+            .where_ne("name", "Grace")
+            .where_gte("age", 36)
+            .where_lte("age", 41)
+            .order_asc("age"),
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(mid.len() == 2 && mid[0].name == "Ada" && mid[1].name == "Alan")
+
+    // where_like + where_null + where_not_null
+    let a_names: [User] = db.get(
+        &orm.from("users").where_like("name", "A%").order_asc("name"),
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(a_names.len() == 2 && a_names[0].name == "Ada" && a_names[1].name == "Alan")
+
+    assert((db.count_of(&orm.from("users").where_null("bio")) else 0) == 1)
+    assert((db.count_of(&orm.from("users").where_not_null("bio")) else 0) == 2)
+
+    // where_in + where_raw
+    let picked: [User] = db.get(
+        &orm.from("users").where_in("name", &[orm.val("Ada"), orm.val("Grace")]).order_asc("name"),
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(picked.len() == 2)
+
+    let raw_f: [User] = db.get(
+        &orm
+            .from("users")
+            .where_raw("age BETWEEN ? AND ?", &[orm.val(35), orm.val(45)])
+            .order_asc("age"),
+    ) else _ {
+        assert(false)
+        return
+    }
+    assert(raw_f.len() == 2 && raw_f[0].name == "Ada" && raw_f[1].name == "Alan")
+
+    // Pagination (page 1 & page 2 of size 2 ordered by name)
+    let p1: [User] = db.get(&orm.from("users").order_asc("name").page(1, 2)) else _ {
+        assert(false)
+        return
+    }
+    let p2: [User] = db.get(&orm.from("users").order_asc("name").page(2, 2)) else _ {
+        assert(false)
+        return
+    }
+    assert(p1.len() == 2 && p1[0].name == "Ada" && p1[1].name == "Alan")
+    assert(p2.len() == 1 && p2[0].name == "Grace")
+
+    // first, one, exists
+    assert(db.exists(&orm.from("users").where_eq("name", "Ada")) else false)
+    assert(!(db.exists(&orm.from("users").where_eq("name", "Ghost")) else true))
+    let top: User = db.one(&orm.from("users").order_desc("score")) else _ {
+        assert(false)
+        return
+    }
+    assert(top.name == "Grace")
+
+    let mut missing_failed = false
+    let _: User = db.one(&orm.from("users").where_eq("name", "Ghost")) else _ {
+        missing_failed = true
+        sample_users()[0].copy()
+    }
+    assert(missing_failed)
+}
+
+test "SQLite: update with set/set_null, delete, and delete_id" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&user_schema("users")) else _ {
+        assert(false)
+        return
+    }
+    for u in &sample_users() {
+        let _ = db.create("users", u) else _ {
+            assert(false)
+            0
+        }
+    }
+
+    let updated = db.update(
+        &orm.from("users").where_eq("name", "Ada").set("age", 37).set_null("bio"),
+    ) else _ {
+        assert(false)
+        0
+    }
+    assert(updated == 1)
+
+    let ada: User = db.one(&orm.from("users").where_eq("name", "Ada")) else _ {
+        assert(false)
+        return
+    }
+    assert(ada.age == 37 && ada.bio.is_none())
+
+    assert((db.delete(&orm.from("users").where_eq("active", false)) else 0) == 1)
+    assert((db.count("users") else 0) == 2)
+
+    assert((db.delete_id("users", 1) else 0) == 1)
+    assert((db.count("users") else 0) == 1)
+}
+
+test "SQLite: JOIN and LEFT JOIN queries decode directly into projection structs" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&user_schema("users")) else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&order_schema("orders", "users")) else _ {
+        assert(false)
+        return
+    }
+
+    let u1 = db.create("users", &sample_users()[0]) else _ {
+        assert(false)
+        0
+    }
+    let u2 = db.create("users", &sample_users()[1]) else _ {
+        assert(false)
+        0
+    }
+    let _ = db.create("orders", &Order(id: 0, user_id: u1, item: str("Laptop"), total: 1200)) else 0
+    let _ = db.create("orders", &Order(id: 0, user_id: u1, item: str("Book"), total: 35)) else 0
+    let _ = db.create("orders", &Order(id: 0, user_id: u2, item: str("Compass"), total: 80)) else 0
+
+    let q = orm
+        .from("users")
+        .select(&["users.name AS user_name", "orders.item", "orders.total"])
+        .join("orders", "users.id", "orders.user_id")
+        .where_gte("orders.total", 50)
+        .order_desc("orders.total")
+
+    let summaries: [OrderSummary] = db.get(&q) else err {
+        assert(false, f"JOIN query failed: {err}")
+        return
+    }
+    assert(summaries.len() == 2)
+    assert(
+        summaries[0].user_name == "Ada" &&
+            summaries[0].item == "Laptop" &&
+            summaries[0].total == 1200,
+    )
+    assert(
+        summaries[1].user_name == "Grace" &&
+            summaries[1].item == "Compass" &&
+            summaries[1].total == 80,
+    )
+}
+
+test "SQLite: tx commits on success and rolls back automatically on error" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&user_schema("users")) else _ {
+        assert(false)
+        return
+    }
+
+    let cnt = db.tx(|tx| {
+        let _ = try tx.create("users", &sample_users()[0])
+        return try tx.count("users")
+    }) else err {
+        assert(false, f"tx commit failed: {err}")
+        return
+    }
+    assert(cnt == 1)
+
+    let mut aborted = false
+    db.tx(|tx| {
+        let _ = try tx.create("users", &sample_users()[1])
+        fail str("force rollback")
+    }) else _ {
+        aborted = true
+    }
+    assert(aborted)
+    assert((db.count("users") else 0) == 1)
+}
+
+test "SQLite: SQL injection payloads are safely parameterized and invalid identifiers rejected" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&user_schema("users")) else _ {
+        assert(false)
+        return
+    }
+
+    let evil = "Ada'; DROP TABLE users; --"
+    let mut u = sample_users()[0].copy()
+    u.name = evil.copy()
+    let id = db.create("users", &u) else _ {
+        assert(false)
+        0
+    }
+
+    let found: User? = db.find_by("users", "name", evil) else _ {
+        assert(false)
+        return
+    }
+    let got = found else {
+        assert(false)
+        return
+    }
+    assert(got.id == id && got.name == evil)
+    assert((db.count("users") else 0) == 1)
+
+    // Invalid table name in query must fail before SQL executes
+    let mut bad_ident = false
+    let _ = db.rows(&orm.from("users; DROP TABLE users")) else _ {
+        bad_ident = true
+        []
+    }
+    assert(bad_ident)
+}
+
+test "SQLite: idempotent migrations track applied IDs and roll back failed migrations" {
+    let mut db = orm.memory() else _ {
+        assert(false)
+        return
+    }
+    let migs = [
+        orm.migration(
+            "001_items",
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+        ),
+        orm.migration("002_seed", "INSERT INTO items (id, name) VALUES (1, 'alpha'), (2, 'beta')"),
+    ]
+
+    let first_run = db.migrate(&migs) else err {
+        assert(false, f"migrate 1 failed: {err}")
+        return
+    }
+    assert(first_run == ["001_items", "002_seed"])
+    assert((db.count("items") else 0) == 2)
+
+    // Second run is a clean no-op
+    let second_run = db.migrate(&migs) else _ {
+        assert(false)
+        return
+    }
+    assert(second_run.is_empty())
+    assert((db.count("items") else 0) == 2)
+
+    // Broken 3rd migration fails without corrupting _orm_migrations
+    let mut with_bad = migs.copy()
+    with_bad.push(orm.migration("003_bad", "THIS IS NOT VALID SQL"))
+    let mut failed_m3 = false
+    let _ = db.migrate(&with_bad) else _ {
+        failed_m3 = true
+        []
+    }
+    assert(failed_m3)
+    assert((db.count("_orm_migrations") else 0) == 2)
+}
+
+test "SQLite: raw_exec, raw_query, raw_as, and disk persistence via orm.sqlite" {
+    let dir = fs.make_temp_dir() else _ {
+        assert(false)
+        return
+    }
+    let db_path = path.join(&dir, "app.db")
+
+    let mut db = orm.sqlite(&db_path) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"orm.sqlite failed: {err}")
+        return
+    }
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL)") else _ {
+        assert(false)
+    }
+    assert(
+        (db.raw_exec(
+            "INSERT INTO notes (id, body) VALUES (?, ?)",
+            &[orm.val(1), orm.val("persisted")],
+        ) else 0) ==
+            1,
+    )
+
+    let counts: [CountRow] = db.raw_as(
+        "SELECT COUNT(*) AS total FROM notes WHERE id >= ?",
+        &[orm.val(1)],
+    ) else err {
+        fs.remove_all(&dir) else _ {}
+        assert(false, f"raw_as failed: {err}")
+        return
+    }
+    assert(counts.len() == 1 && counts[0].total == 1)
+
+    // Reopen from disk to prove durability
+    let mut db2 = orm.sqlite(&db_path) else _ {
+        fs.remove_all(&dir) else _ {}
+        assert(false)
+        return
+    }
+    let rows = db2.raw_query("SELECT body FROM notes WHERE id = ?", &[orm.val(1)]) else _ { [] }
+    assert(rows.len() == 1 && (rows[0].str("body") else "") == "persisted")
+    fs.remove_all(&dir) else _ {}
+}
+
+// =========================================================================
+// Live PostgreSQL End-to-End Tests (gated on KRAKEN_PG_TEST_URL)
+// =========================================================================
+
+test "live PG ORM: create_table, auto-ID create, find, find_by, all, nested JSONB, bools, and TLS" {
+    let cfg = live_pg_config() else { return }
+    let mut db = orm.postgres_config(&cfg) else err {
+        assert(false, f"postgres_config failed: {err}")
+        return
+    }
+    assert(db.dialect() == "postgres")
+    if let ca = os.env("KRAKEN_PG_TEST_CA_PEM") {
+        if !ca.is_empty() {
+            assert(db.driver_mut().client_mut().is_tls())
+        }
+    }
+
+    db.drop_table("orm_pg_users_1") else _ {}
+    db.create_table(&user_schema("orm_pg_users_1")) else err {
+        assert(false, f"PG create_table failed: {err}")
+        return
+    }
+
+    let samples = sample_users()
+    let id1 = db.create("orm_pg_users_1", &samples[0]) else err {
+        assert(false, f"PG create 1 failed: {err}")
+        return
+    }
+    let id2 = db.create("orm_pg_users_1", &samples[1]) else err {
+        assert(false, f"PG create 2 failed: {err}")
+        return
+    }
+    let id3 = db.create("orm_pg_users_1", &samples[2]) else err {
+        assert(false, f"PG create 3 failed: {err}")
+        return
+    }
+    assert(id1 == 1 && id2 == 2 && id3 == 3)
+
+    let ada: User? = db.find("orm_pg_users_1", id1) else err {
+        assert(false, f"PG find failed: {err}")
+        return
+    }
+    let u1 = ada else {
+        assert(false)
+        return
+    }
+    assert(
+        u1.name == "Ada" &&
+            u1.age == 36 &&
+            u1.score == 98.5 &&
+            u1.active &&
+            (u1.bio else "") == "Analytical Engine pioneer" &&
+            u1.tags == ["math", "founder"] &&
+            u1.profile.city == "London" &&
+            u1.profile.verified,
+    )
+
+    let grace: User? = db.find_by("orm_pg_users_1", "email", "grace@example.com") else _ {
+        assert(false)
+        return
+    }
+    let u2 = grace else {
+        assert(false)
+        return
+    }
+    assert(u2.bio.is_none() && u2.active)
+
+    let all_u: [User] = db.all("orm_pg_users_1") else _ {
+        assert(false)
+        return
+    }
+    assert(all_u.len() == 3)
+
+    db.drop_table("orm_pg_users_1") else _ {}
+}
+
+test "live PG ORM: filters, where_in, where_like, where_raw, pagination, save, update, delete" {
+    let cfg = live_pg_config() else { return }
+    let mut db = orm.postgres_config(&cfg) else _ {
+        assert(false)
+        return
+    }
+    db.drop_table("orm_pg_users_2") else _ {}
+    db.create_table(&user_schema("orm_pg_users_2")) else _ {
+        assert(false)
+        return
+    }
+
+    for u in &sample_users() {
+        let _ = db.create("orm_pg_users_2", u) else _ {
+            assert(false)
+            0
+        }
+    }
+
+    // where_eq + where_in + where_raw (? rewritten to $N)
+    let matched: [User] = db.get(
+        &orm
+            .from("orm_pg_users_2")
+            .where_in("name", &[orm.val("Ada"), orm.val("Alan"), orm.val("Grace")])
+            .where_raw("age BETWEEN ? AND ?", &[orm.val(35), orm.val(50)])
+            .order_asc("age"),
+    ) else err {
+        assert(false, f"PG query failed: {err}")
+        return
+    }
+    assert(matched.len() == 2 && matched[0].name == "Ada" && matched[1].name == "Alan")
+
+    // Pagination
+    let p2: [User] = db.get(&orm.from("orm_pg_users_2").order_asc("name").page(2, 2)) else _ {
+        assert(false)
+        return
+    }
+    assert(p2.len() == 1 && p2[0].name == "Grace")
+
+    // Update + set_null + save upsert + delete
+    assert(
+        (db.update(
+            &orm.from("orm_pg_users_2").where_eq("name", "Ada").set("age", 37).set_null("bio"),
+        ) else 0) ==
+            1,
+    )
+    let mut updated_ada: User = db.one(&orm.from("orm_pg_users_2").where_eq("name", "Ada")) else _ {
+        assert(false)
+        return
+    }
+    assert(updated_ada.age == 37 && updated_ada.bio.is_none())
+
+    updated_ada.score = 100.0
+    db.save("orm_pg_users_2", &updated_ada) else err {
+        assert(false, f"PG save failed: {err}")
+        return
+    }
+    let reloaded: User = db.one(&orm.from("orm_pg_users_2").where_eq("id", updated_ada.id)) else _ {
+        assert(false)
+        return
+    }
+    assert(reloaded.score == 100.0)
+
+    assert((db.delete(&orm.from("orm_pg_users_2").where_eq("active", false)) else 0) == 1)
+    assert((db.count("orm_pg_users_2") else 0) == 2)
+    db.drop_table("orm_pg_users_2") else _ {}
+}
+
+test "live PG ORM: JOIN queries, tx commit/rollback, migrations, and raw_as" {
+    let cfg = live_pg_config() else { return }
+    let mut db = orm.postgres_config(&cfg) else _ {
+        assert(false)
+        return
+    }
+    db.drop_table("orm_pg_orders_3") else _ {}
+    db.drop_table("orm_pg_users_3") else _ {}
+    db.create_table(&user_schema("orm_pg_users_3")) else _ {
+        assert(false)
+        return
+    }
+    db.create_table(&order_schema("orm_pg_orders_3", "orm_pg_users_3")) else _ {
+        assert(false)
+        return
+    }
+
+    let u1 = db.create("orm_pg_users_3", &sample_users()[0]) else _ {
+        assert(false)
+        0
+    }
+    let u2 = db.create("orm_pg_users_3", &sample_users()[1]) else _ {
+        assert(false)
+        0
+    }
+    let _ = db.create(
+        "orm_pg_orders_3",
+        &Order(id: 0, user_id: u1, item: str("Server"), total: 2500),
+    ) else 0
+    let _ = db.create(
+        "orm_pg_orders_3",
+        &Order(id: 0, user_id: u2, item: str("Terminal"), total: 400),
+    ) else 0
+
+    let summaries: [OrderSummary] = db.get(
+        &orm
+            .from("orm_pg_users_3")
+            .select(
+                &[
+                    "orm_pg_users_3.name AS user_name",
+                    "orm_pg_orders_3.item",
+                    "orm_pg_orders_3.total",
+                ],
+            )
+            .join("orm_pg_orders_3", "orm_pg_users_3.id", "orm_pg_orders_3.user_id")
+            .order_desc("orm_pg_orders_3.total"),
+    ) else err {
+        assert(false, f"PG JOIN failed: {err}")
+        return
+    }
+    assert(summaries.len() == 2 && summaries[0].user_name == "Ada" && summaries[0].total == 2500)
+
+    // Auto-rollback transaction on PG
+    let mut aborted = false
+    db.tx(|tx| {
+        let _ = try tx.create(
+            "orm_pg_orders_3",
+            &Order(id: 0, user_id: u1, item: str("RolledBack"), total: 999),
+        )
+        fail str("abort pg tx")
+    }) else _ { aborted = true }
+    assert(aborted && (db.count("orm_pg_orders_3") else 0) == 2)
+
+    // Raw query with ? placeholders rewritten to $1
+    let counts: [CountRow] = db.raw_as(
+        "SELECT COUNT(*) AS total FROM orm_pg_orders_3 WHERE total >= ?",
+        &[orm.val(500)],
+    ) else err {
+        assert(false, f"PG raw_as failed: {err}")
+        return
+    }
+    assert(counts.len() == 1 && counts[0].total == 1)
+
+    // Idempotent migrations on PG
+    db.drop_table("_orm_migrations") else _ {}
+    db.drop_table("orm_pg_mig_t") else _ {}
+    let migs = [
+        orm.migration(
+            "pg_001",
+            "CREATE TABLE orm_pg_mig_t (id INT PRIMARY KEY, label TEXT NOT NULL)",
+        ),
+        orm.migration("pg_002", "INSERT INTO orm_pg_mig_t VALUES (1, 'ok')"),
+    ]
+    let ran1 = db.migrate(&migs) else err {
+        assert(false, f"PG migrate 1 failed: {err}")
+        return
+    }
+    assert(ran1 == ["pg_001", "pg_002"])
+    let ran2 = db.migrate(&migs) else _ {
+        assert(false)
+        return
+    }
+    assert(ran2.is_empty())
+
+    db.drop_table("orm_pg_mig_t") else _ {}
+    db.drop_table("_orm_migrations") else _ {}
+    db.drop_table("orm_pg_orders_3") else _ {}
+    db.drop_table("orm_pg_users_3") else _ {}
+}
+
+fn run_portable_app[D: Driver](db: &mut orm.Db[D], tbl: &str) fails str {
+    try db.drop_table(tbl)
+    try db.create_table(&user_schema(tbl))
+    for u in &sample_users() {
+        let _ = try db.create(tbl, u)
+    }
+    let adults: [User] = try db.get(
+        &orm.from(tbl).where_eq("active", true).where_gt("age", 30).order_asc("name"),
+    )
+    assert(adults.len() == 2 && adults[0].name == "Ada" && adults[1].name == "Grace")
+    assert(adults[0].profile.city == "London" && adults[1].bio.is_none())
+
+    let _ = try db.update(&orm.from(tbl).where_eq("name", "Ada").set("age", 40))
+    let ada: User = try db.one(&orm.from(tbl).where_eq("name", "Ada"))
+    assert(ada.age == 40)
+    try db.drop_table(tbl)
+}
+
+test "identical generic application code runs unchanged on both SQLite and live PostgreSQL" {
+    let mut sq = orm.memory() else err {
+        assert(false, f"memory failed: {err}")
+        return
+    }
+    run_portable_app(&mut sq, "portable_users") else err {
+        assert(false, f"portable app on SQLite failed: {err}")
+        return
+    }
+
+    if let cfg = live_pg_config() {
+        let mut pg_db = orm.postgres_config(&cfg) else err {
+            assert(false, f"PG connect failed: {err}")
+            return
+        }
+        run_portable_app(&mut pg_db, "portable_pg_users") else err {
+            assert(false, f"portable app on Postgres failed: {err}")
+            return
+        }
+    }
+}
