@@ -1170,3 +1170,80 @@ test "none is looked up as NULL" {
     assert((db.count_of(&orm.from("things").where_ne("note", nothing.copy())) else -1) == 1)
     assert((db.count_of(&orm.from("things").where_gt("note", nothing)) else -1) == -1)
 }
+
+test "in raw SQL, a ? in quotes or in a comment is no parameter, and every letter stays" {
+    let mut db = orm.memory() else err {
+        assert(false, err)
+        return
+    }
+    db.exec("CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT)") else err {
+        assert(false, err)
+        return
+    }
+    let added = db.raw_exec(
+        "INSERT INTO notes VALUES (1, 'café?'), (2, ?)",
+        &[orm.val("né")],
+    ) else -1
+    assert(added == 2)
+    let rows = db.raw_query(
+        "SELECT body FROM notes /* not this ? */ WHERE id = ? -- nor this ?\n ORDER BY id",
+        &[orm.val(2)],
+    ) else err {
+        assert(false, err)
+        return
+    }
+    assert(rows.len() == 1)
+    let body = rows[0].str("body") else {
+        assert(false)
+        return
+    }
+    assert(body == "né")
+    // Looked up through a parameter, the text is as it was written.
+    let cafe = db.raw_query("SELECT id FROM notes WHERE body = ?", &[orm.val("café?")]) else err {
+        assert(false, err)
+        return
+    }
+    assert(cafe.len() == 1)
+    assert((db.raw_exec("INSERT INTO notes VALUES (3, ?)", &[orm.val("who?")]) else -1) == 1)
+    let q = orm.from("notes").where_raw("body = 'who?' AND id = ?", &[orm.val(3)])
+    assert((db.count_of(&q) else -1) == 1)
+    let doubled = orm.from("notes").where_raw("body = 'it''s ?' OR \"body\" = ?", &[orm.val("né")])
+    assert((db.count_of(&doubled) else -1) == 1)
+}
+
+struct Kid {
+    id: int
+    parent: int
+}
+
+test "a transaction whose commit fails is rolled back, so the next one works" {
+    let mut db = orm.memory() else err {
+        assert(false, err)
+        return
+    }
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY)",
+        "CREATE TABLE kids (id INTEGER PRIMARY KEY, parent INTEGER REFERENCES parents(id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO parents VALUES (1)",
+    ] {
+        db.exec(sql) else err {
+            assert(false, err)
+            return
+        }
+    }
+    // The foreign key is checked only at the commit.
+    let bad = db.tx(|tx| { return try tx.insert("kids", &Kid(id: 1, parent: 99)) }) else err {
+        assert(err.contains("FOREIGN KEY"), err)
+        -1
+    }
+    assert(bad == -1)
+    let good = db.tx(|tx| { return try tx.insert("kids", &Kid(id: 2, parent: 1)) }) else err {
+        assert(false, err)
+        return
+    }
+    assert(good == 1 && (db.count("kids") else -1) == 1)
+    assert((db.insert_many("kids", &[Kid(id: 3, parent: 98)]) else -1) == -1)
+    assert((db.insert_many("kids", &[Kid(id: 4, parent: 1)]) else -1) == 1)
+    assert((db.count("kids") else -1) == 2)
+}

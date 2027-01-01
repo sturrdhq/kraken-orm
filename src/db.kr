@@ -108,7 +108,7 @@ pub struct Db[D: Driver] {
                 self.drv.rollback() else _ {}
                 fail f"failed to record migration '{m.id}': {err}"
             }
-            try self.drv.commit()
+            try self.commit_or_roll_back()
             applied_ids.push(m.id.copy())
             ran.push(m.id.copy())
         }
@@ -168,7 +168,7 @@ pub struct Db[D: Driver] {
             }
             total += n
         }
-        try self.drv.commit()
+        try self.commit_or_roll_back()
         return total
     }
 
@@ -352,8 +352,17 @@ pub struct Db[D: Driver] {
             self.drv.rollback() else _ {}
             fail err
         }
-        try self.drv.commit()
+        try self.commit_or_roll_back()
         return out
+    }
+
+    /// A commit that fails leaves the transaction open in SQLite. Without the rollback, everything after it would stay
+    /// uncommitted and get lost at the end, and every later `tx` would fail.
+    fn commit_or_roll_back(&mut self) fails str {
+        self.drv.commit() else err {
+            self.drv.rollback() else _ {}
+            fail err
+        }
     }
 
     /// Executes a raw SQL script / DDL statement directly.

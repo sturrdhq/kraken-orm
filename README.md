@@ -78,6 +78,12 @@ fn main() fails str {
 - **`delete` and `update` without a condition.** A forgotten `where_eq` would change every row. `db.delete_all("users")` deletes them all, and `.every_row()` in a query says the same for an update.
 - **`limit`, `offset`, `join`, `group_by` and `distinct` in a `delete` or `update`.** Until 0.1, they were left out without a word, so `delete` with `limit(1)` deleted every row.
 
+A transaction whose commit fails is rolled back, so that the next one can start. Until 0.1, it stayed open, and what came
+after it was never saved.
+
+In raw SQL (`where_raw`, `raw_query` and `raw_exec`), a `?` in quotes or in a comment is no parameter, and letters such as
+`é` stay. Until 0.1, both were changed.
+
 `where_eq("note", none)` looks for an empty field, as `where_null("note")` does.
 
 ## License
