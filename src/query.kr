@@ -61,6 +61,7 @@ pub struct Query {
     pub limit_n: int?
     pub offset_n: int?
     updates: [FieldPair]
+    all_rows: bool
 
     /// Creates a new query targeting `table`.
     pub fn from(table: &str) -> Query {
@@ -75,6 +76,7 @@ pub struct Query {
             limit_n: none,
             offset_n: none,
             updates: [],
+            all_rows: false,
         )
     }
 
@@ -241,6 +243,14 @@ pub struct Query {
         return next
     }
 
+    /// Says that an update or a delete without a condition really means every row of the table.
+    /// Without it, both are an error, because a forgotten condition would change or remove everything.
+    pub fn every_row(self) -> Query {
+        let mut next = self
+        next.all_rows = true
+        return next
+    }
+
     fn add_cmp(self, col: &str, op: &str, v: SqlValue) -> Query {
         let mut next = self
         next.filters.push(Filter.Cmp(col: col.copy(), op: op.copy(), value: v))
@@ -305,6 +315,9 @@ pub struct Query {
 
         if let lim = self.limit_n {
             sql.push_str(&f" LIMIT {lim}")
+        } else if self.offset_n.is_some() {
+            // SQLite takes OFFSET only after a LIMIT. This is the largest number that SQLite and PostgreSQL both know.
+            sql.push_str(" LIMIT 9223372036854775807")
         }
         if let off = self.offset_n {
             sql.push_str(&f" OFFSET {off}")
@@ -313,9 +326,19 @@ pub struct Query {
         return CompiledSql(sql: sql, params: params)
     }
 
-    /// Compiles `SELECT COUNT(*) AS count FROM ...` for `drv`.
+    /// Compiles `SELECT COUNT(*) AS count FROM ...` for `drv`. With `distinct` or `group_by`, it counts the rows that the
+    /// query would give. `limit` and `offset` don't matter, so the same query gives the number of pages.
     pub fn build_count[D: Driver](&self, drv: &D) -> CompiledSql fails str {
         let tbl = try validate_ident(&self.table)
+        if self.is_distinct || !self.groups.is_empty() {
+            let mut inner = self.copy()
+            inner.orders.clear()
+            inner.limit_n = none
+            inner.offset_n = none
+            let rows = try inner.build_select(drv, &[])
+            let sql = f"SELECT COUNT(*) AS count FROM ({rows.sql}) AS counted"
+            return CompiledSql(sql: sql, params: rows.params)
+        }
         let mut sql = f"SELECT COUNT(*) AS count FROM {drv.quote_ident(&tbl)}"
         try self.append_joins(drv, &mut sql)
         let mut params: [SqlValue] = []
@@ -329,6 +352,7 @@ pub struct Query {
         if self.updates.is_empty() {
             fail str("update query has no .set(...) assignments")
         }
+        try self.check_change("update")
         let mut sql = f"UPDATE {drv.quote_ident(&tbl)} SET "
         let mut params: [SqlValue] = []
         let mut i = 0usize
@@ -346,10 +370,35 @@ pub struct Query {
     /// Compiles a `DELETE` statement for `drv`.
     pub fn build_delete[D: Driver](&self, drv: &D) -> CompiledSql fails str {
         let tbl = try validate_ident(&self.table)
+        try self.check_change("delete")
         let mut sql = f"DELETE FROM {drv.quote_ident(&tbl)}"
         let mut params: [SqlValue] = []
         try self.append_where(drv, &mut sql, &mut params)
         return CompiledSql(sql: sql, params: params)
+    }
+
+    /// An update or a delete must not change more rows than the query says: parts that SQL doesn't have there are an error
+    /// instead of being left out, and so is a missing condition.
+    fn check_change(&self, what: &str) fails str {
+        let extra = if self.limit_n.is_some() {
+            "limit"
+        } else if self.offset_n.is_some() {
+            "offset"
+        } else if !self.joins.is_empty() {
+            "join"
+        } else if !self.groups.is_empty() {
+            "group_by"
+        } else if self.is_distinct {
+            "distinct"
+        } else {
+            ""
+        }
+        if extra != "" {
+            fail f"{what} can't use `{extra}`: name the rows with a condition, for example `where_in(\"id\", ..)`"
+        }
+        if self.filters.is_empty() && !self.all_rows {
+            fail f"{what} without a condition would change every row of '{self.table}': add a `where_eq(..)`, or `every_row()` if you mean it"
+        }
     }
 
     fn append_joins[D: Driver](&self, drv: &D, sql: &mut str) fails str {
@@ -372,8 +421,19 @@ pub struct Query {
             when &self.filters[i] {
                 Cmp(col, op, value) {
                     let qcol = try quote_col_ref(drv, col)
-                    params.push(value.copy())
-                    sql.push_str(&f"{qcol} {op} {drv.placeholder(params.len())}")
+                    if value.is_null() {
+                        // In SQL, nothing is equal to NULL, not even NULL.
+                        if op == "=" {
+                            sql.push_str(&f"{qcol} IS NULL")
+                        } else if op == "!=" {
+                            sql.push_str(&f"{qcol} IS NOT NULL")
+                        } else {
+                            fail f"`{col} {op} NULL` is never true: use where_null or where_not_null"
+                        }
+                    } else {
+                        params.push(value.copy())
+                        sql.push_str(&f"{qcol} {op} {drv.placeholder(params.len())}")
+                    }
                 }
                 InList(col, values) {
                     let qcol = try quote_col_ref(drv, col)

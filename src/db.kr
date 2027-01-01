@@ -245,6 +245,11 @@ pub struct Db[D: Driver] {
         return try self.delete(&Query.from(table_name).where_eq("id", id))
     }
 
+    /// Deletes every row of `table_name` and returns how many there were.
+    pub fn delete_all(&mut self, table_name: &str) -> int fails str {
+        return try self.delete(&Query.from(table_name).every_row())
+    }
+
     // --- Executing Query Builders ---
 
     /// Executes `q` and returns raw database-agnostic `SqlRow`s (useful for JOINs and aggregates).
@@ -312,13 +317,13 @@ pub struct Db[D: Driver] {
         return (try self.count_of(q)) > 0
     }
 
-    /// Executes an `UPDATE` built from `q`'s `.set(...)` and `.where_*(...)` clauses.
+    /// Executes an `UPDATE` built from `q`'s `.set(...)` and `.where_*(...)` clauses. To change every row, add `.every_row()`.
     pub fn update(&mut self, q: &Query) -> int fails str {
         let compiled = try q.build_update(&self.drv)
         return try self.drv.execute(&compiled.sql, &compiled.params)
     }
 
-    /// Executes a `DELETE` built from `q`'s `.where_*(...)` clauses.
+    /// Executes a `DELETE` built from `q`'s `.where_*(...)` clauses. Without one, it is an error: see `delete_all`.
     pub fn delete(&mut self, q: &Query) -> int fails str {
         let compiled = try q.build_delete(&self.drv)
         return try self.drv.execute(&compiled.sql, &compiled.params)

@@ -72,3 +72,14 @@ fn main() fails str {
 - **Fluent, SQL-injection-safe query builder (`orm.from`):** `select`, `distinct`, `where_eq`/`ne`/`gt`/`gte`/`lt`/`lte`/`like`/`in`/`null`/`not_null`/`raw`, `join`, `left_join`, `group_by`, `order_asc`/`desc`, `limit`, `offset`, `page`, and `set`/`set_null`.
 - **Portable schema builder & migrations:** `orm.table("...")` generates SQLite or PostgreSQL DDL automatically (including foreign keys and indexes), and `db.migrate(&migrations)` tracks applied migrations idempotently inside transactions.
 - **Transactions & raw SQL escape hatch:** `db.tx(|tx| ...)` commits on success and rolls back automatically on error; `db.raw_query`, `db.raw_exec`, and `db.raw_as[T]` support `?` placeholders rewritten per dialect.
+
+## What it refuses
+
+- **`delete` and `update` without a condition.** A forgotten `where_eq` would change every row. `db.delete_all("users")` deletes them all, and `.every_row()` in a query says the same for an update.
+- **`limit`, `offset`, `join`, `group_by` and `distinct` in a `delete` or `update`.** Until 0.1, they were left out without a word, so `delete` with `limit(1)` deleted every row.
+
+`where_eq("note", none)` looks for an empty field, as `where_null("note")` does.
+
+## License
+
+[MIT](LICENSE)

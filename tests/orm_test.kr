@@ -1093,3 +1093,80 @@ test "identical generic application code runs unchanged on both SQLite and live 
         }
     }
 }
+
+struct Thing {
+    id: int
+    name: str
+    note: str?
+}
+
+/// Four rows, with the name `b` twice and one note.
+fn things() -> orm.Db[SqliteDriver] fails str {
+    let mut db = try orm.memory()
+    try db.create_table(&orm.table("things").id("id").text("name").nullable_text("note"))
+    for name in ["a", "b", "b", "c"] {
+        let note: str? = name == "a" ? str("first") : none
+        let _ = try db.create("things", &Thing(id: 0, name: name.copy(), note: note))
+    }
+    return db
+}
+
+test "offset works without a limit" {
+    let mut db = things() else err {
+        assert(false, err)
+        return
+    }
+    let rest: [Thing] = db.get(&orm.from("things").order_asc("id").offset(3)) else err {
+        assert(false, err)
+        return
+    }
+    assert(rest.len() == 1 && rest[0].name == "c")
+}
+
+test "counting counts what the query would give" {
+    let mut db = things() else err {
+        assert(false, err)
+        return
+    }
+    let names = orm.from("things").select(&["name"])
+    assert((db.count_of(&names.copy()) else 0) == 4)
+    assert((db.count_of(&names.copy().distinct()) else 0) == 3)
+    assert((db.count_of(&names.copy().group_by("name")) else 0) == 3)
+    assert(
+        (db.count_of(&names.copy().distinct().where_ne("name", "a").order_asc("name")) else 0) == 2,
+    )
+    assert((db.count_of(&names.limit(1)) else 0) == 4, "the limit doesn't matter")
+}
+
+test "delete and update never change more rows than the query says" {
+    let mut db = things() else err {
+        assert(false, err)
+        return
+    }
+    for q in [
+        orm.from("things"),
+        orm.from("things").where_eq("name", "b").limit(1),
+        orm.from("things").every_row().offset(1),
+        orm.from("things").where_eq("name", "b").join("others", "things.id", "others.id"),
+        orm.from("things").where_eq("name", "b").distinct(),
+    ] {
+        assert((db.delete(q) else -1) == -1, "deleted")
+        assert((db.update(&q.copy().set("name", "x")) else -1) == -1, "updated")
+    }
+    assert((db.count("things") else 0) == 4)
+
+    assert((db.update(&orm.from("things").set("name", "x").every_row()) else 0) == 4)
+    assert((db.delete(&orm.from("things").where_in("id", &[])) else -1) == 0)
+    assert((db.delete_all("things") else 0) == 4)
+}
+
+test "none is looked up as NULL" {
+    let mut db = things() else err {
+        assert(false, err)
+        return
+    }
+    let nothing: str? = none
+    assert((db.count_of(&orm.from("things").where_eq("note", nothing.copy())) else -1) == 3)
+    assert((db.count_of(&orm.from("things").where_ne("note", nothing.copy())) else -1) == 1)
+    assert((db.count_of(&orm.from("things").where_gt("note", nothing)) else -1) == -1)
+}
