@@ -54,10 +54,36 @@ pub struct Db[D: Driver] {
 
     /// Creates a table and its indexes from a portable `TableSchema`.
     pub fn create_table(&mut self, schema: &TableSchema) fails str {
-        let stmts = try schema.to_sql(&self.drv)
+        let mut there: [IndexOwner] = []
+        if !schema.indexes.is_empty() { there = try self.index_owners(&schema.name) }
+        let stmts = try schema.sql_beside(&self.drv, there)
         for s in &stmts {
             try self.drv.exec_raw(s)
         }
+    }
+
+    /// The indexes that are there already and could have the same name as one of `table`. In SQLite and PostgreSQL, two tables can't
+    /// have indexes with the same name.
+    fn index_owners(&mut self, table: &str) -> [IndexOwner] fails str {
+        let valid = try validate_ident(table)
+        let start = cut(&f"idx_{valid}", 46).replace("_", "!_")
+        let sql = when self.drv.dialect() {
+            "sqlite" {
+                f"SELECT name, tbl_name AS owner FROM sqlite_master WHERE type = 'index' AND name LIKE '{start}%' ESCAPE '!'"
+            }
+            // Asked like this, PostgreSQL answers faster than from its list pg_indexes.
+            "postgres" {
+                f"SELECT i.relname AS name, t.relname AS owner FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid WHERE i.relnamespace = current_schema()::regnamespace AND i.relname LIKE '{start}%' ESCAPE '!'"
+            }
+            _ { return [] }
+        }
+        let mut owners: [IndexOwner] = []
+        for row in &try self.drv.query(&sql, &[], &[]) {
+            let name = row.str("name") else { continue }
+            let table = row.str("owner") else { continue }
+            owners.push(IndexOwner(name: name.copy(), table: table.copy()))
+        }
+        return owners
     }
 
     /// Drops `table` if it exists.

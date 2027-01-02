@@ -223,7 +223,14 @@ pub struct TableSchema {
     }
 
     /// Renders `CREATE TABLE IF NOT EXISTS ...` and index DDL tailored to `drv`.
+    ///
+    /// This knows only its own table. `Db.create_table` also looks at the indexes that other tables have already.
     pub fn to_sql[D: Driver](&self, drv: &D) -> [str] fails str {
+        return try self.sql_beside(drv, [])
+    }
+
+    /// The same for a database that has the indexes `there`.
+    fn sql_beside[D: Driver](&self, drv: &D, there: [IndexOwner]) -> [str] fails str {
         let tbl = try validate_ident(&self.name)
         if self.columns.is_empty() {
             fail f"table '{tbl}' must have at least one column"
@@ -273,9 +280,7 @@ pub struct TableSchema {
         ddl.push(')')
 
         let mut stmts: [str] = [ddl]
-        // PostgreSQL keeps only the first 63 bytes of a name.
-        let most = drv.dialect() == "postgres" ? 63usize : 1000000usize
-        let mut index_names: [IndexName] = []
+        let mut names = IndexNames(table: tbl.copy(), dialect: drv.dialect().copy(), there: there)
         let mut idx_n = 0usize
         while idx_n < self.indexes.len() {
             let idx = &self.indexes[idx_n]
@@ -290,8 +295,7 @@ pub struct TableSchema {
                     name_parts.push_str(&f"_{vc}")
                     k += 1
                 }
-                let what = f"{col_sql} {idx.unique}"
-                let index = index_name(name_parts, what, most, &mut index_names)
+                let index = names.pick(name_parts, f"{col_sql} {idx.unique}")
                 let kw = idx.unique ?
                     "CREATE UNIQUE INDEX IF NOT EXISTS" :
                     "CREATE INDEX IF NOT EXISTS"
@@ -303,27 +307,77 @@ pub struct TableSchema {
     }
 }
 
-// An index of this table that has its name already. `what` is on which columns it is, and if it is unique.
-struct IndexName {
-    kept: str
-    full: str
-    what: str
+// An index that is in the database already, and the table that it belongs to.
+struct IndexOwner {
+    name: str
+    table: str
 }
 
-/// If another index before has the same name, `IF NOT EXISTS` would leave this one out without an error. So then, and only then, it gets
-/// a name that ends with a number made from all of it. All others keep the name that they have in databases that are there already.
-fn index_name(full: str, what: str, most: usize, before: &mut [IndexName]) -> str {
-    let kept = cut(&full, most).copy()
-    if let other = before.find(|one| one.kept == kept) {
-        // The same index twice is only one.
-        if other.what == what { return full }
-        let all = other.full == full ? &what : &full
-        let mut sum = 14695981039346656037u64
-        for byte in all.bytes() { sum = (sum ^ byte as u64).wrapping_mul(1099511628211u64) }
-        return f"{cut(&full, 46)}_{sum:016x}"
+// An index that got its name. `plain` is the one it would have alone, `what` is on which columns it is, and if it is unique.
+struct IndexName {
+    plain: str
+    what: str
+    name: str
+}
+
+// Gives the indexes of one table their names. If another index has the same name, `IF NOT EXISTS` would leave this one out without an
+// error. So then, and only then, it gets another one. All others keep the name that they have in databases that are there already.
+struct IndexNames {
+    table: str
+    dialect: str
+    there: [IndexOwner]
+    given: [IndexName] = []
+
+    fn pick(&mut self, full: str, columns: str) -> str {
+        let what = self.same_case(&columns)
+        let start = cut(&full, 46)
+        // These two end with a number. The first one is as in 0.3.1, the last one no other index can have.
+        let second = f"{start}_{number_of(&full):016x}"
+        let last = f"{start}_{number_of(&self.same_case(&f"{full} {columns}")):016x}"
+        for name in [&full, &second] {
+            let plain = self.kept(name)
+            if let other = self.given.find(|one| one.plain == plain) {
+                if other.what != what { continue }
+                // The same index twice is only one. But 0.3.1 made it again with the second name, so no other one can have that.
+                let same = other.name.copy()
+                self.given.push(IndexName(plain: self.kept(&second), what: what, name: second))
+                return same
+            }
+            // An index that got the last name stays with it, also when the other table is gone.
+            let moved = self.owner(&last).is_some() || self.is_of_another_table(name)
+            let chosen = moved ? last : name.copy()
+            self.given.push(IndexName(plain: plain, what: what, name: chosen.copy()))
+            return chosen
+        }
+        return last
     }
-    before.push(IndexName(kept: kept, full: full.copy(), what: what))
-    return full
+
+    fn owner(&self, name: &str) -> str? {
+        let kept = self.kept(name)
+        let found = self.there.find(|one| self.kept(&one.name) == kept) else { return none }
+        return self.same_case(&found.table)
+    }
+
+    fn is_of_another_table(&self, name: &str) -> bool {
+        let owner = self.owner(name) else { return false }
+        return owner != self.same_case(&self.table)
+    }
+
+    /// The name as the database compares it. PostgreSQL keeps only the first 63 bytes.
+    fn kept(&self, name: &str) -> str {
+        return self.dialect == "postgres" ? cut(name, 63).copy() : self.same_case(name)
+    }
+
+    /// SQLite doesn't tell capitals apart in names.
+    fn same_case(&self, text: &str) -> str {
+        return self.dialect == "sqlite" ? text.to_lower() : text.copy()
+    }
+}
+
+fn number_of(text: &str) -> u64 {
+    let mut sum = 14695981039346656037u64
+    for byte in text.bytes() { sum = (sum ^ byte as u64).wrapping_mul(1099511628211u64) }
+    return sum
 }
 
 /// The start of a text, with at most `most` bytes and no half letter.

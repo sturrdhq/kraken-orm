@@ -1335,6 +1335,10 @@ fn index_names[D: Driver](drv: &D) -> [str] {
         .index(&["id"])
         .index(&["shipping_address_country_of_origin_code"])
         .index(&["shipping_address_country_of_origin_name"])
+    return names_of(&schema, drv)
+}
+
+fn names_of[D: Driver](schema: &orm.TableSchema, drv: &D) -> [str] {
     let sql = schema.to_sql(drv) else err {
         assert(false, err)
         return []
@@ -1394,4 +1398,110 @@ fn check_same_names(one_first: bool) fails str {
 
 test "an index never gets lost because another one has the same name" {
     for one_first in [true, false] { check_same_names(one_first) else err { assert(false, err) } }
+}
+
+test "in PostgreSQL, a second index keeps the name that 0.3.1 gave it" {
+    let mut post = MysqlMockDriver.new()
+    post.name = "postgres"
+    let second = "idx_t_a_077339f81e6ad0df"
+    let schema = orm.table("t").text("a").index(&["a"]).unique_index(&["a"])
+    assert(names_of(&schema, &post) == [str("idx_t_a"), second.copy()], names_of(&schema, &post)[1])
+
+    // 0.3.1 gave that name to the same index too, if it was there twice. Then the unique one needs another.
+    let twice = orm.table("t").text("a").index(&["a"]).index(&["a"]).unique_index(&["a"])
+    let names = names_of(&twice, &post)
+    assert(names[0] == names[1] && names[2] != names[0] && names[2] != second, names.join(" "))
+}
+
+test "three indexes with the same first 63 letters all get their own name in PostgreSQL" {
+    let mut post = MysqlMockDriver.new()
+    post.name = "postgres"
+    let code = "shipping_address_country_of_origin_code"
+    let name = "shipping_address_country_of_origin_name"
+    let schema = orm
+        .table("customer_invoice_positions")
+        .text(code)
+        .text(name)
+        .index(&[code])
+        .index(&[name])
+        .unique_index(&[name])
+    let kept = names_of(&schema, &post).map(|one| (one.slice(0, 63) else one).copy())
+    assert(kept[0] != kept[1] && kept[1] != kept[2] && kept[0] != kept[2], kept.join(" "))
+}
+
+fn check_capitals() fails str {
+    let mut db = try orm.memory()
+    let schema = orm
+        .table("t")
+        .id("id")
+        .text("a")
+        .text("b")
+        .text("a_B")
+        .index(&["a"])
+        .unique_index(&["A"])
+        .index(&["a", "b"])
+        .unique_index(&["a_B"])
+    try db.create_table(&schema)
+    try db.exec("insert into t (a, b, a_B) values ('1', '2', '3')")
+    let mut errors = 0
+    db.exec("insert into t (a, b, a_B) values ('1', '5', '6')") else _ { errors += 1 }
+    db.exec("insert into t (a, b, a_B) values ('7', '8', '3')") else _ { errors += 1 }
+    assert(errors == 2, f"{errors} of 2 double values were refused")
+}
+
+test "SQLite doesn't tell capitals apart in the name of an index, and none gets lost" {
+    check_capitals() else err { assert(false, err) }
+}
+
+fn index_list[D: Driver](db: &mut orm.Db[D]) -> str fails str {
+    let sql = db.dialect() == "sqlite" ?
+        "SELECT tbl_name AS owner, name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_orm_pg_i%' ORDER BY name" :
+        "SELECT tablename AS owner, indexname AS name FROM pg_indexes WHERE indexname LIKE 'idx_orm_pg_i%' ORDER BY indexname"
+    let mut list: [str] = []
+    for row in &try db.raw_query(sql, &[]) {
+        list.push(f"{row.str("owner") else ""}.{row.str("name") else ""}")
+    }
+    return list.join(" ")
+}
+
+// Both tables would call their index idx_orm_pg_i_a_b.
+fn check_two_tables[D: Driver](db: &mut orm.Db[D]) fails str {
+    let first = orm.table("orm_pg_i").text("a_b").index(&["a_b"])
+    let second = orm.table("orm_pg_i_a").text("b").unique_index(&["b"])
+    try db.drop_table("orm_pg_i")
+    try db.drop_table("orm_pg_i_a")
+    try db.create_table(&first)
+    try db.create_table(&second)
+    try db.exec("insert into orm_pg_i_a (b) values ('1')")
+    let mut refused = false
+    db.exec("insert into orm_pg_i_a (b) values ('1')") else _ { refused = true }
+    assert(refused, "a double value got in")
+
+    // Nothing changes when the program starts again, also without the first table.
+    let list = try index_list(db)
+    assert(list.starts_with("orm_pg_i.idx_orm_pg_i_a_b orm_pg_i_a.idx_orm_pg_i_a_b_"), list)
+    try db.create_table(&second)
+    try db.create_table(&first)
+    assert(try index_list(db) == list, try index_list(db))
+    try db.drop_table("orm_pg_i")
+    try db.create_table(&second)
+    assert(f"orm_pg_i.idx_orm_pg_i_a_b {try index_list(db)}" == list, try index_list(db))
+    try db.drop_table("orm_pg_i_a")
+}
+
+test "two tables whose indexes would have the same name both get theirs" {
+    let mut db = orm.memory() else err {
+        assert(false, err)
+        return
+    }
+    check_two_tables(&mut db) else err { assert(false, err) }
+}
+
+test "live PG ORM: two tables whose indexes would have the same name both get theirs" {
+    let cfg = live_pg_config() else { return }
+    let mut db = orm.postgres_config(&cfg) else err {
+        assert(false, err)
+        return
+    }
+    check_two_tables(&mut db) else err { assert(false, err) }
 }
