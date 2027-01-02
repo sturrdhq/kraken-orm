@@ -91,6 +91,9 @@ it found nothing.
 A `tx`, or an `insert_many`, inside a `tx` is a savepoint: an error in it undoes only what it did, and the outer `tx` goes on.
 Until 0.1, the inner one failed, because a database can't start a transaction inside another one.
 
+`create_table` doesn't change indexes that are there. If an `index` becomes a `unique_index` with the same columns later, drop
+the old one first, for example in a migration. Otherwise the unique one is left out.
+
 ## License
 
 [MIT](LICENSE)

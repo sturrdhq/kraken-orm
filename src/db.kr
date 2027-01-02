@@ -71,9 +71,9 @@ pub struct Db[D: Driver] {
             "sqlite" {
                 f"SELECT name, tbl_name AS owner FROM sqlite_master WHERE type = 'index' AND name LIKE '{start}%' ESCAPE '!'"
             }
-            // Asked like this, PostgreSQL answers faster than from its list pg_indexes.
+            // Tables, views and sequences count too, because an index can't have their name either. They have no owner here.
             "postgres" {
-                f"SELECT i.relname AS name, t.relname AS owner FROM pg_class i JOIN pg_index x ON x.indexrelid = i.oid JOIN pg_class t ON t.oid = x.indrelid WHERE i.relnamespace = current_schema()::regnamespace AND i.relname LIKE '{start}%' ESCAPE '!'"
+                f"SELECT i.relname AS name, coalesce(t.relname, '') AS owner FROM pg_class i LEFT JOIN pg_index x ON x.indexrelid = i.oid LEFT JOIN pg_class t ON t.oid = x.indrelid WHERE i.relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = current_schema()) AND i.relname LIKE '{start}%' ESCAPE '!'"
             }
             _ { return [] }
         }
@@ -81,7 +81,7 @@ pub struct Db[D: Driver] {
         for row in &try self.drv.query(&sql, &[], &[]) {
             let name = row.str("name") else { continue }
             let table = row.str("owner") else { continue }
-            owners.push(IndexOwner(name: name.copy(), table: table.copy()))
+            owners.push(IndexOwner(name: name, table: table))
         }
         return owners
     }

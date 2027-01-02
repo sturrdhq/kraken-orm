@@ -1505,3 +1505,41 @@ test "live PG ORM: two tables whose indexes would have the same name both get th
     }
     check_two_tables(&mut db) else err { assert(false, err) }
 }
+
+// A double value in `a` has to be refused.
+fn check_unique(db: &mut orm.Db[orm.PgDriver], table: &str) fails str {
+    try db.create_table(&orm.table(table).text("a").unique_index(&["a"]))
+    try db.exec(f"insert into {table} (a) values ('1')")
+    let mut refused = false
+    db.exec(f"insert into {table} (a) values ('1')") else _ { refused = true }
+    assert(refused, "a double value got in")
+}
+
+fn check_schema_name() fails str {
+    let cfg = live_pg_config() else { return }
+    let mut db = try orm.postgres_config(&cfg)
+    try db.exec("DROP SCHEMA IF EXISTS \"Orm Pg Shop\" CASCADE")
+    try db.exec("CREATE SCHEMA \"Orm Pg Shop\"")
+    try db.exec("SET search_path TO \"Orm Pg Shop\"")
+    try check_unique(&mut db, "orm_pg_shop")
+    try db.exec("DROP SCHEMA \"Orm Pg Shop\" CASCADE")
+}
+
+test "live PG ORM: create_table works in a schema with capitals and a space in its name" {
+    check_schema_name() else err { assert(false, err) }
+}
+
+fn check_table_with_the_name() fails str {
+    let cfg = live_pg_config() else { return }
+    let mut db = try orm.postgres_config(&cfg)
+    try db.drop_table("orm_pg_named")
+    try db.drop_table("idx_orm_pg_named_a")
+    try db.exec("CREATE TABLE idx_orm_pg_named_a (x INTEGER)")
+    try check_unique(&mut db, "orm_pg_named")
+    try db.drop_table("orm_pg_named")
+    try db.drop_table("idx_orm_pg_named_a")
+}
+
+test "live PG ORM: an index is made even if a table has its name" {
+    check_table_with_the_name() else err { assert(false, err) }
+}

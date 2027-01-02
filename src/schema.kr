@@ -200,6 +200,9 @@ pub struct TableSchema {
     }
 
     /// Adds a unique index covering the columns in `cols`.
+    ///
+    /// `Db.create_table` doesn't change indexes that are there. If `index` with the same columns becomes `unique_index` later, drop the
+    /// old one first, for example in a migration.
     pub fn unique_index(self, cols: &[&str]) -> TableSchema {
         let mut next = self
         let mut list: [str] = []
