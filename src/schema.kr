@@ -273,6 +273,8 @@ pub struct TableSchema {
         ddl.push(')')
 
         let mut stmts: [str] = [ddl]
+        let is_postgres = drv.dialect() == "postgres"
+        let mut index_names: [str] = []
         let mut idx_n = 0usize
         while idx_n < self.indexes.len() {
             let idx = &self.indexes[idx_n]
@@ -287,12 +289,13 @@ pub struct TableSchema {
                     name_parts.push_str(&f"_{vc}")
                     k += 1
                 }
+                let index = is_postgres ?
+                    postgres_index_name(name_parts, &mut index_names) :
+                    name_parts
                 let kw = idx.unique ?
                     "CREATE UNIQUE INDEX IF NOT EXISTS" :
                     "CREATE INDEX IF NOT EXISTS"
-                stmts.push(
-                    f"{kw} {drv.quote_ident(&index_name(name_parts))} ON {drv.quote_ident(&tbl)} ({col_sql})",
-                )
+                stmts.push(f"{kw} {drv.quote_ident(&index)} ON {drv.quote_ident(&tbl)} ({col_sql})")
             }
             idx_n += 1
         }
@@ -300,13 +303,27 @@ pub struct TableSchema {
     }
 }
 
-/// PostgreSQL cuts a name after 63 bytes. Then two indexes of a table could get the same one, and the second would be left
-/// out without an error. So a longer name ends with a number that is made from all of it.
-fn index_name(full: str) -> str {
-    if full.len() <= 63 { return full }
-    let mut sum = 14695981039346656037u64
-    for byte in full.bytes() { sum = (sum ^ byte as u64).wrapping_mul(1099511628211u64) }
-    return f"{full.slice(0, 46) else ""}_{sum:016x}"
+/// PostgreSQL keeps only the first 63 bytes of a name. If an index before has the same ones, `IF NOT EXISTS` would leave this one out
+/// without an error. So then, and only then, it gets a name that ends with a number made from all of it. All others keep the name that
+/// they have in databases that are there already.
+fn postgres_index_name(full: str, before: &mut [str]) -> str {
+    let kept = cut(&full, 63).copy()
+    if before.contains(&kept) {
+        let mut sum = 14695981039346656037u64
+        for byte in full.bytes() { sum = (sum ^ byte as u64).wrapping_mul(1099511628211u64) }
+        return f"{cut(&full, 46)}_{sum:016x}"
+    }
+    before.push(kept)
+    return full
+}
+
+/// The start of a text, with at most `most` bytes and no half letter.
+fn cut(text: &str, most: usize) -> &str from text {
+    if text.len() <= most { return text }
+    for left in 0usize..4 {
+        if let part = text.slice(0, most - left) { return part }
+    }
+    return ""
 }
 
 /// Top-level helper to start defining a portable table schema.
