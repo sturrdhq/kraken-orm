@@ -1319,8 +1319,36 @@ test "live PG ORM: NaN and infinity come back as numbers" {
     assert(rows.len() == 1 && rows[0].len() == 3)
     let a = rows[0].float("a") else 0.0
     assert(
-        a != a &&
+        a.is_nan() &&
             (rows[0].float("b") else 0.0) == -float.inf &&
             (rows[0].float("c") else 0.0) == float.inf,
     )
+}
+
+test "indexes with long names stay apart, and short names are as before" {
+    let schema = orm
+        .table("customer_invoice_positions")
+        .id("id")
+        .text("shipping_address_country_of_origin_code")
+        .text("shipping_address_country_of_origin_name")
+        .index(&["id"])
+        .index(&["shipping_address_country_of_origin_code"])
+        .index(&["shipping_address_country_of_origin_name"])
+    let db = SqliteDriver.memory() else err {
+        assert(false, err)
+        return
+    }
+    let sql = schema.to_sql(&db) else err {
+        assert(false, err)
+        return
+    }
+    let mut names: [str] = []
+    for statement in sql[1..] {
+        let parts = statement.split("\"")
+        assert(parts[1].len() <= 63, statement)
+        assert(!names.contains(parts[1]), statement)
+        names.push(parts[1].copy())
+    }
+    assert(names.len() == 3 && names[0] == "idx_customer_invoice_positions_id", names[0])
+    assert(names[1].starts_with("idx_customer_invoice_positions_shipping_addres_"), names[1])
 }

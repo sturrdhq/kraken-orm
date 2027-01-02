@@ -291,13 +291,22 @@ pub struct TableSchema {
                     "CREATE UNIQUE INDEX IF NOT EXISTS" :
                     "CREATE INDEX IF NOT EXISTS"
                 stmts.push(
-                    f"{kw} {drv.quote_ident(&name_parts)} ON {drv.quote_ident(&tbl)} ({col_sql})",
+                    f"{kw} {drv.quote_ident(&index_name(name_parts))} ON {drv.quote_ident(&tbl)} ({col_sql})",
                 )
             }
             idx_n += 1
         }
         return stmts
     }
+}
+
+/// PostgreSQL cuts a name after 63 bytes. Then two indexes of a table could get the same one, and the second would be left
+/// out without an error. So a longer name ends with a number that is made from all of it.
+fn index_name(full: str) -> str {
+    if full.len() <= 63 { return full }
+    let mut sum = 14695981039346656037u64
+    for byte in full.bytes() { sum = (sum ^ byte as u64).wrapping_mul(1099511628211u64) }
+    return f"{full.slice(0, 46) else ""}_{sum:016x}"
 }
 
 /// Top-level helper to start defining a portable table schema.
