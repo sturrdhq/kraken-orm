@@ -27,10 +27,12 @@ import "std/clock"
 /// ```
 pub struct Db[D: Driver] {
     drv: D
+    /// How many transactions are open inside each other. Inside the first one, each further one is a savepoint.
+    depth: int
 
     /// Wraps a `Driver` instance in a `Db` handle.
     pub fn new(driver: D) -> Db[D] {
-        return Db(drv: driver)
+        return Db(drv: driver, depth: 0)
     }
 
     /// Returns the active dialect name (`"sqlite"`, `"postgres"`, etc.).
@@ -94,9 +96,9 @@ pub struct Db[D: Driver] {
             if applied_ids.contains(&m.id) {
                 continue
             }
-            try self.drv.begin()
+            let part = try self.begin_part()
             self.drv.exec_raw(&m.up_sql) else err {
-                self.drv.rollback() else _ {}
+                self.undo_part(&part)
                 fail f"migration '{m.id}' failed: {err}"
             }
             let now_secs = clock.now_ms() / 1000
@@ -105,10 +107,10 @@ pub struct Db[D: Driver] {
                 &ins_sql,
                 &[SqlValue.Text(m.id.copy()), SqlValue.Int(now_secs)],
             ) else err {
-                self.drv.rollback() else _ {}
+                self.undo_part(&part)
                 fail f"failed to record migration '{m.id}': {err}"
             }
-            try self.commit_or_roll_back()
+            try self.commit_part(&part)
             applied_ids.push(m.id.copy())
             ran.push(m.id.copy())
         }
@@ -151,24 +153,24 @@ pub struct Db[D: Driver] {
     pub fn insert_many[T](&mut self, table_name: &str, records: &[T]) -> int fails str {
         if records.is_empty() { return 0 }
         let tbl = try validate_ident(table_name)
-        try self.drv.begin()
+        let part = try self.begin_part()
         let mut total = 0
         for rec in records {
             let fields = struct_to_fields(rec) else err {
-                self.drv.rollback() else _ {}
+                self.undo_part(&part)
                 fail err
             }
             let compiled = build_insert_sql(&self.drv, &tbl, &fields, false) else err {
-                self.drv.rollback() else _ {}
+                self.undo_part(&part)
                 fail err
             }
             let n = self.drv.execute(&compiled.sql, &compiled.params) else err {
-                self.drv.rollback() else _ {}
+                self.undo_part(&part)
                 fail err
             }
             total += n
         }
-        try self.commit_or_roll_back()
+        try self.commit_part(&part)
         return total
     }
 
@@ -331,7 +333,8 @@ pub struct Db[D: Driver] {
 
     // --- Transactions & Raw SQL Escape Hatch ---
 
-    /// Runs `body` inside a transaction, committing on success or rolling back automatically on error.
+    /// Runs `body` inside a transaction, committing on success or rolling back automatically on error. Inside another `tx`,
+    /// it is a savepoint: an error undoes only what this `body` did.
     ///
     /// ```kraken
     /// import "orm"
@@ -347,13 +350,47 @@ pub struct Db[D: Driver] {
         &mut self,
         body: &mut fn(&mut Db[D]) -> T fails str,
     ) -> T from body, self fails str {
-        try self.drv.begin()
+        let part = try self.begin_part()
         let out = body(self) else err {
-            self.drv.rollback() else _ {}
+            self.undo_part(&part)
             fail err
         }
-        try self.commit_or_roll_back()
+        try self.commit_part(&part)
         return out
+    }
+
+    /// Starts a transaction, or a savepoint if one is open already, so that `tx` and `insert_many` also work inside a `tx`.
+    /// Gives the name of the savepoint.
+    fn begin_part(&mut self) -> str? fails str {
+        if self.depth == 0 {
+            try self.drv.begin()
+            self.depth = 1
+            return none
+        }
+        let name = f"orm_part_{self.depth}"
+        try self.drv.exec_raw(&f"SAVEPOINT {name}")
+        self.depth += 1
+        return name
+    }
+
+    fn commit_part(&mut self, savepoint: &(str?)) fails str {
+        self.depth -= 1
+        if let name = savepoint {
+            try self.drv.exec_raw(&f"RELEASE SAVEPOINT {name}")
+            return
+        }
+        try self.commit_or_roll_back()
+    }
+
+    /// Undoes only what happened since `begin_part`: inside another transaction, that one stays open.
+    fn undo_part(&mut self, savepoint: &(str?)) {
+        self.depth -= 1
+        if let name = savepoint {
+            self.drv.exec_raw(&f"ROLLBACK TO SAVEPOINT {name}") else _ {}
+            self.drv.exec_raw(&f"RELEASE SAVEPOINT {name}") else _ {}
+            return
+        }
+        self.drv.rollback() else _ {}
     }
 
     /// A commit that fails leaves the transaction open in SQLite. Without the rollback, everything after it would stay

@@ -1247,3 +1247,58 @@ test "a transaction whose commit fails is rolled back, so the next one works" {
     assert((db.insert_many("kids", &[Kid(id: 4, parent: 1)]) else -1) == 1)
     assert((db.count("kids") else -1) == 2)
 }
+
+test "tx and insert_many inside a tx" {
+    let mut db = orm.memory() else err {
+        assert(false, err)
+        return
+    }
+    db.exec("CREATE TABLE kids (id INTEGER PRIMARY KEY, parent INTEGER)") else err {
+        assert(false, err)
+        return
+    }
+    let n = db.tx(|tx| {
+        let _ = try tx.insert_many("kids", &[Kid(id: 1, parent: 1), Kid(id: 2, parent: 1)])
+        // The inner one fails, so only its own row goes away.
+        let failed = tx.tx(|inner| {
+            let _ = try inner.insert("kids", &Kid(id: 3, parent: 1))
+            let _ = try inner.insert("kids", &Kid(id: 1, parent: 1))
+            return 0
+        }) else -1
+        assert(failed == -1)
+        let kept = try tx.tx(|inner| { return try inner.insert("kids", &Kid(id: 4, parent: 1)) })
+        return try tx.count("kids") + kept * 0
+    }) else err {
+        assert(false, err)
+        return
+    }
+    assert(n == 3 && (db.count("kids") else -1) == 3)
+    // When the outer one fails, the inner ones that worked go away too.
+    let _ = db.tx(|tx| {
+        let _ = try tx.tx(|inner| { return try inner.insert("kids", &Kid(id: 5, parent: 1)) })
+        let _ = try tx.insert("kids", &Kid(id: 1, parent: 1))
+        return 0
+    }) else -1
+    assert((db.count("kids") else -1) == 3)
+    assert((db.insert_many("kids", &[Kid(id: 6, parent: 1)]) else -1) == 1)
+}
+
+test "where_in finds NULL, and a wrong order direction is an error" {
+    let mut db = things() else err {
+        assert(false, err)
+        return
+    }
+    let all = db.count("things") else -1
+    let with_note = db.count_of(&orm.from("things").where_not_null("note")) else -1
+    let nothing: str? = none
+    let q = orm.from("things").where_in("note", &[orm.val(nothing.copy())])
+    assert((db.count_of(&q) else -1) == all - with_note)
+    let both = orm.from("things").where_in("note", &[orm.val(nothing), orm.val("never there")])
+    assert((db.count_of(&both) else -1) == all - with_note)
+    assert((db.rows(&orm.from("things").order_by("name", "DESC ")) else []).len() == all as usize)
+    let _ = db.rows(&orm.from("things").order_by("name", "descending")) else err {
+        assert(err.contains("'descending'"), err)
+        return
+    }
+    assert(false, "descending was taken as ascending")
+}

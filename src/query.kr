@@ -18,6 +18,8 @@ struct JoinClause {
 struct OrderClause {
     col: str
     desc: bool
+    /// A direction that is neither `asc` nor `desc`, for the error when the query is built.
+    wrong_dir: str?
 }
 
 /// Compiled SQL string and ordered parameter values ready for a `Driver`.
@@ -192,9 +194,10 @@ pub struct Query {
 
     /// Appends an `ORDER BY` clause for `col` with direction `"asc"` or `"desc"` (case-insensitive).
     pub fn order_by(self, col: &str, dir: &str) -> Query {
-        let is_desc = dir.trim().to_lower() == "desc"
+        let d = dir.trim().to_lower()
+        let wrong: str? = if d == "asc" || d == "desc" { none } else { dir.copy() }
         let mut next = self
-        next.orders.push(OrderClause(col: col.copy(), desc: is_desc))
+        next.orders.push(OrderClause(col: col.copy(), desc: d == "desc", wrong_dir: wrong))
         return next
     }
 
@@ -307,6 +310,9 @@ pub struct Query {
             while i < self.orders.len() {
                 if i > 0 { sql.push_str(", ") }
                 let qcol = try quote_col_ref(drv, &self.orders[i].col)
+                if let wrong = &self.orders[i].wrong_dir {
+                    fail f"order direction '{wrong}' for '{self.orders[i].col}' is neither \"asc\" nor \"desc\""
+                }
                 let dir = self.orders[i].desc ? "DESC" : "ASC"
                 sql.push_str(&f"{qcol} {dir}")
                 i += 1
@@ -437,18 +443,26 @@ pub struct Query {
                 }
                 InList(col, values) {
                     let qcol = try quote_col_ref(drv, col)
-                    if values.is_empty() {
-                        sql.push_str("1 = 0")
-                    } else {
-                        sql.push_str(&f"{qcol} IN (")
-                        let mut k = 0usize
-                        while k < values.len() {
-                            if k > 0 { sql.push_str(", ") }
-                            params.push(values[k].copy())
-                            sql.push_str(&drv.placeholder(params.len()))
-                            k += 1
+                    let mut listed = str("")
+                    let mut has_null = false
+                    for v in values {
+                        if v.is_null() {
+                            has_null = true
+                            continue
                         }
-                        sql.push(')')
+                        if !listed.is_empty() { listed.push_str(", ") }
+                        params.push(v.copy())
+                        listed.push_str(&drv.placeholder(params.len()))
+                    }
+                    // In SQL, NULL is never in a list, so it is looked up with IS NULL, as `where_eq` does.
+                    if listed.is_empty() && has_null {
+                        sql.push_str(&f"{qcol} IS NULL")
+                    } else if listed.is_empty() {
+                        sql.push_str("1 = 0")
+                    } else if has_null {
+                        sql.push_str(&f"({qcol} IN ({listed}) OR {qcol} IS NULL)")
+                    } else {
+                        sql.push_str(&f"{qcol} IN ({listed})")
                     }
                 }
                 IsNull(col, negated) {
