@@ -3,7 +3,7 @@ format = 1
 
 [[library]]
 git = "github.com/sturrdhq/kraken-pg"
-version = "0.4.0"
-commit = "90b462fb5950a8bd25f0e46a80e7d6e0360a6b85"
-checksum = "sha256:814fce8fdc094edb15f86ff24637de04732eaf01cbf009f0a308f1987de756b3"
+version = "0.4.2"
+commit = "0b9c70ff3d5fd8e8a1ca040d9ae4d147bc11c53c"
+checksum = "sha256:d6c8343e9ffb955b5e5d0ca0e5d5a7fdb6fc9f0a59945a44c37292eb3f8ea3a1"
 uses = ["net"]

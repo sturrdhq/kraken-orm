@@ -7,4 +7,4 @@ edition = "2026"
 kraken = "0.9"
 
 [dependencies]
-pg = { git = "github.com/sturrdhq/kraken-pg", version = "0.4.0" }
+pg = { git = "github.com/sturrdhq/kraken-pg", version = "0.4.2" }
