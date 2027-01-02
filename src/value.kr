@@ -103,13 +103,13 @@ pub enum SqlValue {
     /// Binary values are base64-encoded strings, and `Json` values are parsed when valid.
     pub fn to_json(&self) -> json.Json {
         return when self {
-            Null { json.Json.Null }
-            Int(n) { json.Json.Int(n) }
-            Float(f) { json.Json.Num(f) }
-            Bool(b) { json.Json.Bool(b) }
-            Text(s) { json.Json.Str(s.copy()) }
-            Bytes(b) { json.Json.Str(encoding.encode_base64(b)) }
-            Json(raw) { json.parse(raw) else _ { json.Json.Str(raw.copy()) } }
+            Null { none }
+            Int(n) { n }
+            Float(f) { f }
+            Bool(b) { b }
+            Text(s) { s.copy() }
+            Bytes(b) { encoding.encode_base64(b) }
+            Json(raw) { json.parse(raw) else _ { raw.copy() } }
         }
     }
 }
@@ -149,7 +149,7 @@ pub fn json_val(raw: &str) -> SqlValue {
 /// Converts a parsed `std/json` value into its corresponding `SqlValue` variant.
 /// Arrays and objects are serialized to `SqlValue.Json`.
 pub fn json_to_sql_value(j: &json.Json) -> SqlValue {
-    return when j {
+    return when j.kind() {
         Null { SqlValue.Null }
         Bool(b) { SqlValue.Bool(b) }
         Int(n) { SqlValue.Int(n) }
@@ -285,6 +285,8 @@ pub struct SqlRow {
             ))
             i += 1
         }
+        // `add` can't reserve the room for all columns, and takes up to 60% longer.
+        // lint: allow(old-json)
         return json.Json.Object(members)
     }
 
