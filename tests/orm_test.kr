@@ -1362,3 +1362,36 @@ test "indexes with long names stay apart in PostgreSQL, and keep the names that 
         names[2],
     )
 }
+
+fn check_same_names(one_first: bool) fails str {
+    let mut db = try orm.memory()
+    let plain = orm.table("t").id("id").text("a").text("b").text("a_b")
+    // The same columns with and without `unique`, in both orders, and two lists of columns that look the same in a name.
+    let schema = one_first ?
+        plain.unique_index(&["a"]).index(&["a"]).index(&["a", "b"]).unique_index(&["a_b"]) :
+        plain
+            .index(&["a"])
+            .unique_index(&["a"])
+            .unique_index(&["a_b"])
+            .index(&["a", "b"])
+            .index(&["a"])
+    try db.create_table(&schema)
+    // A second time changes nothing.
+    try db.create_table(&schema)
+    try db.exec("insert into t (a, b, a_b) values ('1', '2', '3')")
+    let mut errors = 0
+    db.exec("insert into t (a, b, a_b) values ('1', '5', '6')") else _ { errors += 1 }
+    db.exec("insert into t (a, b, a_b) values ('7', '8', '3')") else _ { errors += 1 }
+    assert(errors == 2, f"{errors} of 2 double values were refused")
+    let commands = try schema.to_sql(&try SqliteDriver.memory())
+    let mut names: [str] = []
+    for line in commands[1..] {
+        let name = line.replace("`", "\"").split("\"")[1].copy()
+        if !names.contains(&name) { names.push(name) }
+    }
+    assert(names.len() == 4 && names[0] == "idx_t_a", names.join(" "))
+}
+
+test "an index never gets lost because another one has the same name" {
+    for one_first in [true, false] { check_same_names(one_first) else err { assert(false, err) } }
+}
