@@ -1302,3 +1302,25 @@ test "where_in finds NULL, and a wrong order direction is an error" {
     }
     assert(false, "descending was taken as ascending")
 }
+
+test "live PG ORM: NaN and infinity come back as numbers" {
+    let cfg = live_pg_config() else { return }
+    let mut db = orm.postgres_config(&cfg) else err {
+        assert(false, err)
+        return
+    }
+    let rows = db.raw_query(
+        "SELECT 'NaN'::float8 AS a, '-Infinity'::float8 AS b, $1::float8 AS c",
+        &[SqlValue.Float(float.inf)],
+    ) else err {
+        assert(false, err)
+        return
+    }
+    assert(rows.len() == 1 && rows[0].len() == 3)
+    let a = rows[0].float("a") else 0.0
+    assert(
+        a != a &&
+            (rows[0].float("b") else 0.0) == -float.inf &&
+            (rows[0].float("c") else 0.0) == float.inf,
+    )
+}

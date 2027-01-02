@@ -61,10 +61,11 @@ fn to_pg_params(params: &[SqlValue]) -> [pg.Param] {
 
 fn pg_row_to_sql_row(row: &pg.Row) -> SqlRow {
     let mut vals: [SqlValue] = []
-    vals.reserve(row.values.len())
+    let count = row.columns().len()
+    vals.reserve(count)
     let mut i = 0usize
-    while i < row.values.len() {
-        let oid = i < row.type_oids.len() ? row.type_oids[i] : pg.OID_TEXT
+    while i < count {
+        let oid = row.type_oid(i)
         let cell = row.get_str(i)
         let sv = if let s = cell {
             if oid == pg.OID_BOOL {
@@ -76,7 +77,7 @@ fn pg_row_to_sql_row(row: &pg.Row) -> SqlRow {
             {
                 if let n = s.parse_int() { SqlValue.Int(n) } else { SqlValue.Text(s.copy()) }
             } else if oid == pg.OID_FLOAT4 || oid == pg.OID_FLOAT8 {
-                if let f = s.parse_float() { SqlValue.Float(f) } else { SqlValue.Text(s.copy()) }
+                if let f = row.get_float(i) { SqlValue.Float(f) } else { SqlValue.Text(s.copy()) }
             } else if oid == pg.OID_BYTEA {
                 if let b = row.get_bytes(i) { SqlValue.Bytes(b) } else { SqlValue.Text(s.copy()) }
             } else if oid == pg.OID_JSON || oid == pg.OID_JSONB {
@@ -90,7 +91,7 @@ fn pg_row_to_sql_row(row: &pg.Row) -> SqlRow {
         vals.push(sv)
         i += 1
     }
-    return SqlRow(columns: row.columns.copy(), values: vals)
+    return SqlRow(columns: row.columns().copy(), values: vals)
 }
 
 impl Driver for PgDriver {
